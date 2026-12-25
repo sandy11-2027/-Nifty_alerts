@@ -19,7 +19,7 @@ def send_telegram_alert(message):
 
 def get_recommended_strike(spot_price, direction, weekday):
     atm_strike = round(spot_price / 50) * 50
-    if weekday in:   # Mon, Tue, Fri -> ATM
+    if weekday in: (0, 1, 4) # Mon, Tue, Fri -> ATM
         step, tag = 0, "ATM"
     elif weekday == 2:         # Wednesday -> 1-Step ITM
         step, tag = 50, "1-Step ITM"
