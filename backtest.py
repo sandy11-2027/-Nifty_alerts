@@ -13,9 +13,11 @@ IST = pytz.timezone("Asia/Kolkata")
 def send_telegram_alert(message):
     host = ".".join(["api", "telegram", "org"])
     url = f"https://{host}/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message}
-    res = requests.post(url, json=payload, timeout=10)
-    print("Telegram response:", res.status_code, res.text)
+    for i in range(0, len(message), 3500):
+        chunk = message[i:i + 3500]
+        payload = {"chat_id": TELEGRAM_CHAT_ID, "text": chunk}
+        res = requests.post(url, json=payload, timeout=10)
+        print("Telegram response:", res.status_code)
 
 def get_recommended_strike(spot_price, direction, weekday):
     atm_strike = round(spot_price / 50) * 50
@@ -116,11 +118,20 @@ def run_weekly_backtest():
             print(line)
             results.append(line)
 
-    if results:
-        report = f"📊 *5-Day Nifty Backtest ({len(results)} Fresh Signals):*\n\n" + "\n".join(results)
+        if results:
+        wins = sum(1 for r in results if "Target Hit" in r)
+        losses = sum(1 for r in results if "SL Hit" in r)
+        closed = wins + losses
+        win_rate = round((wins / closed) * 100, 1) if closed > 0 else 0
+        header = (
+            f"📊 5-Day Nifty Backtest ({len(results)} Signals)\n"
+            f"✅ Wins: {wins} | ❌ Losses: {losses} | Win Rate: {win_rate}%\n\n"
+        )
+        report = header + "\n".join(results)
     else:
-        report = "📊 *5-Day Nifty Backtest:* 0 fresh signals found."
+        report = "📊 5-Day Nifty Backtest: 0 fresh signals found."
     send_telegram_alert(report)
 
 if __name__ == "__main__":
     run_weekly_backtest()
+
