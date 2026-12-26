@@ -33,16 +33,17 @@ def get_recommended_strike(spot_price, direction, weekday):
 def check_candle(row):
     spot = float(row["Close"])
     ema9, ema20 = float(row["EMA_9"]), float(row["EMA_20"])
+    ema20_15m = float(row["EMA_20_15M"])
     roc, rsi = float(row["ROC_12"]), float(row["RSI_14"])
     macd_l, macd_s, macd_h = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"]), float(row["MACD_HIST"])
     atr = float(row["ATR_14"])
     candle_size = float(row["High"] - row["Low"])
 
-    if not (15 <= atr <= 40) or candle_size > (2 * atr):
+    if pd.isna(ema20_15m) or not (15 <= atr <= 40) or candle_size > (2 * atr):
         return ""
-    if (spot > ema9 > ema20) and (roc > 0.15) and (55 <= rsi <= 70) and (macd_l > macd_s and macd_h > 0):
+    if (spot > ema9 > ema20) and (spot > ema20_15m) and (roc > 0.15) and (55 <= rsi <= 68) and (macd_l > macd_s and macd_h > 0):
         return "CALL"
-    if (spot < ema9 < ema20) and (roc < -0.15) and (30 <= rsi <= 45) and (macd_l < macd_s and macd_h < 0):
+    if (spot < ema9 < ema20) and (spot < ema20_15m) and (roc < -0.15) and (32 <= rsi <= 45) and (macd_l < macd_s and macd_h < 0):
         return "PUT"
     return ""
 
@@ -57,6 +58,12 @@ def run_weekly_backtest():
 
     df.index = df.index.tz_convert(IST)
 
+    # Calculate 15-min 20 EMA and map cleanly back to 5-min candles (no lookahead)
+    df_15m = df["Close"].resample("15min").last().dropna()
+    ema20_15m = ta.ema(df_15m, length=20).shift(1)
+    df["EMA_20_15M"] = ema20_15m.reindex(df.index, method="ffill")
+
+    # 5-min Indicators
     df["EMA_9"] = ta.ema(df["Close"], length=9)
     df["EMA_20"] = ta.ema(df["Close"], length=20)
     df["ROC_12"] = ta.roc(df["Close"], length=12)
@@ -72,23 +79,34 @@ def run_weekly_backtest():
     df["PREV_SIGNAL"] = df["SIGNAL"].shift(1).fillna("")
 
     results = []
+    last_signal_time = {"CALL": None, "PUT": None}
+
     for i in range(1, len(df)):
         row = df.iloc[i]
         ts = df.index[i]
         t = ts.time()
 
-        in_morning = datetime.time(9, 45) <= t <= datetime.time(12, 0)
-        in_afternoon = datetime.time(13, 30) <= t <= datetime.time(15, 15)
+        in_morning = datetime.time(9, 45) <= t <= datetime.time(11, 45)
+        in_afternoon = datetime.time(13, 30) <= t <= datetime.time(14, 45)
         if not (in_morning or in_afternoon):
             continue
 
         sig = row["SIGNAL"]
         if sig != "" and sig != row["PREV_SIGNAL"]:
+            # 30-minute cooldown filter for same direction
+            if last_signal_time[sig] is not None:
+                mins_since = (ts - last_signal_time[sig]).total_seconds() / 60.0
+                if mins_since < 30:
+                    continue
+
+            last_signal_time[sig] = ts
             is_call = (sig == "CALL")
             spot = float(row["Close"])
             atr = float(row["ATR_14"])
+
+            target_mult = 3.0 if in_morning else 2.25
             sl = round(spot - (1.5 * atr), 2) if is_call else round(spot + (1.5 * atr), 2)
-            target = round(spot + (3.0 * atr), 2) if is_call else round(spot - (3.0 * atr), 2)
+            target = round(spot + (target_mult * atr), 2) if is_call else round(spot - (target_mult * atr), 2)
             strike = get_recommended_strike(spot, sig, ts.weekday())
 
             same_day_rest = df.iloc[i+1:]
@@ -121,12 +139,12 @@ def run_weekly_backtest():
         closed = wins + losses
         win_rate = round((wins / closed) * 100, 1) if closed > 0 else 0
         header = (
-            f"5-Day Nifty Backtest ({len(results)} Fresh Signals)\n"
+            f"Upgraded 5-Day Nifty Backtest ({len(results)} Filtered Signals)\n"
             f"Wins: {wins} | Losses: {losses} | Win Rate: {win_rate}%\n\n"
         )
         report = header + "\n".join(results)
     else:
-        report = "5-Day Nifty Backtest: 0 fresh signals found."
+        report = "Upgraded 5-Day Nifty Backtest: 0 signals found."
 
     send_telegram_alert(report)
 
