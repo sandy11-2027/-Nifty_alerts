@@ -13,7 +13,7 @@ IST = pytz.timezone("Asia/Kolkata")
 def send_telegram_alert(message):
     host = ".".join(["api", "telegram", "org"])
     url = f"https://{host}/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "Markdown"}
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message[:3800]}
     res = requests.post(url, json=payload, timeout=10)
     print("Telegram response:", res.status_code, res.text)
 
@@ -33,19 +33,16 @@ def get_recommended_strike(spot_price, direction, weekday):
 def check_candle(row):
     spot = float(row["Close"])
     ema9, ema20 = float(row["EMA_9"]), float(row["EMA_20"])
-    roc, rsi = float(row["ROC_12"]), float(row["RSI_14"])
-    macd_l, macd_s, macd_h = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"]), float(row["MACD_HIST"])
-    atr = float(row["ATR_14"])
-    candle_size = float(row["High"] - row["Low"])
+    rsi, rsi_prev = float(row["RSI_14"]), float(row["RSI_PREV"])
+    macd_l, macd_s = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"])
 
-    if not (15 <= atr <= 40) or candle_size > (2 * atr):
-        return None
-
-    if (spot > ema9 > ema20) and (roc > 0.15) and (55 <= rsi <= 70) and (macd_l > macd_s and macd_h > 0):
+    if pd.isna(rsi_prev):
+        return ""
+    if (spot > ema9 > ema20) and (30 < rsi < 70) and (rsi > rsi_prev) and (macd_l > macd_s):
         return "CALL"
-    if (spot < ema9 < ema20) and (roc < -0.15) and (30 <= rsi <= 45) and (macd_l < macd_s and macd_h < 0):
+    if (spot < ema9 < ema20) and (30 < rsi < 70) and (rsi < rsi_prev) and (macd_l < macd_s):
         return "PUT"
-    return None
+    return ""
 
 def run_check():
     now_ist = datetime.datetime.now(IST)
@@ -54,8 +51,8 @@ def run_check():
         return
 
     t = now_ist.time()
-    in_morning = datetime.time(9, 45) <= t <= datetime.time(12, 0)
-    in_afternoon = datetime.time(13, 30) <= t <= datetime.time(15, 15)
+    in_morning = datetime.time(9, 45) <= t <= datetime.time(11, 45)
+    in_afternoon = datetime.time(13, 30) <= t <= datetime.time(14, 20)
     if not (in_morning or in_afternoon):
         print("Outside trading session window.")
         return
@@ -68,49 +65,103 @@ def run_check():
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
 
+    df.index = df.index.tz_convert(IST)
+
     df["EMA_9"] = ta.ema(df["Close"], length=9)
     df["EMA_20"] = ta.ema(df["Close"], length=20)
-    df["ROC_12"] = ta.roc(df["Close"], length=12)
     df["RSI_14"] = ta.rsi(df["Close"], length=14)
+    df["RSI_PREV"] = df["RSI_14"].shift(1)
 
     macd = ta.macd(df["Close"], fast=12, slow=26, signal=9)
     df["MACD_LINE"] = macd["MACD_12_26_9"]
     df["MACD_SIGNAL"] = macd["MACDs_12_26_9"]
-    df["MACD_HIST"] = macd["MACDh_12_26_9"]
     df["ATR_14"] = ta.atr(df["High"], df["Low"], df["Close"], length=14)
 
-    c = df.iloc[-2]       # Last completed 5-min candle
-    prev = df.iloc[-3]    # Candle right before it
+    today_df = df.iloc[:-1]
+    today_df = today_df[today_df.index.date == now_ist.date()]
+    if len(today_df) < 2:
+        return
 
-    current_signal = check_candle(c)
-    prev_signal = check_candle(prev)
+    last_signal_time = {"CALL": None, "PUT": None}
+    armed = {"CALL": True, "PUT": True}
+    daily_sl_count = 0
+    open_trades = []
+    triggered_today = None
 
-    # Only send an alert when a brand-new setup triggers
-    if current_signal and current_signal != prev_signal:
-        direction = current_signal
+    for idx in range(len(today_df)):
+        row = today_df.iloc[idx]
+        ts = today_df.index[idx]
+        rt = ts.time()
+        hi, lo = float(row["High"]), float(row["Low"])
+
+        # Track whether any earlier trade today hit SL or Target
+        still_open = []
+        for tr in open_trades:
+            if tr["dir"] == "CALL":
+                if lo <= tr["sl"]:
+                    daily_sl_count += 1
+                elif hi < tr["target"]:
+                    still_open.append(tr)
+            else:
+                if hi >= tr["sl"]:
+                    daily_sl_count += 1
+                elif lo > tr["target"]:
+                    still_open.append(tr)
+        open_trades = still_open
+
+        # Re-arm direction when price pulls back to touch/cross 20 EMA
+        if lo <= float(row["EMA_20"]):
+            armed["CALL"] = True
+        if hi >= float(row["EMA_20"]):
+            armed["PUT"] = True
+
+        m_win = datetime.time(9, 45) <= rt <= datetime.time(11, 45)
+        a_win = datetime.time(13, 30) <= rt <= datetime.time(14, 20)
+        if not (m_win or a_win) or daily_sl_count >= 2:
+            continue
+
+        sig = check_candle(row)
+        if sig != "" and armed[sig]:
+            if last_signal_time[sig] is not None and (ts - last_signal_time[sig]).total_seconds() / 60.0 < 30:
+                continue
+
+            last_signal_time[sig] = ts
+            armed[sig] = False
+            spot = float(row["Close"])
+            atr = float(row["ATR_14"])
+            t_mult = 3.0 if m_win else 2.25
+            sl = round(spot - (1.5 * atr), 2) if sig == "CALL" else round(spot + (1.5 * atr), 2)
+            target = round(spot + (t_mult * atr), 2) if sig == "CALL" else round(spot - (t_mult * atr), 2)
+
+            open_trades.append({"dir": sig, "sl": sl, "target": target})
+
+            if idx == len(today_df) - 1:
+                triggered_today = (sig, row, sl, target)
+
+    if triggered_today:
+        direction, c, sl, target = triggered_today
         is_call = (direction == "CALL")
         emoji = "🟢" if is_call else "🔴"
 
         spot = float(c["Close"])
         ema9, ema20 = float(c["EMA_9"]), float(c["EMA_20"])
-        roc, rsi = float(c["ROC_12"]), float(c["RSI_14"])
-        macd_h, atr = float(c["MACD_HIST"]), float(c["ATR_14"])
-
+        rsi = float(c["RSI_14"])
+        macd_l, macd_s = float(c["MACD_LINE"]), float(c["MACD_SIGNAL"])
+        atr = float(c["ATR_14"])
         strike = get_recommended_strike(spot, direction, now_ist.weekday())
-        sl = round(spot - (1.5 * atr), 2) if is_call else round(spot + (1.5 * atr), 2)
-        target = round(spot + (3.0 * atr), 2) if is_call else round(spot - (3.0 * atr), 2)
 
         msg = (
-            f"{emoji} *NIFTY {direction} MOMENTUM (NEW)*\n"
-            f"Spot: `{spot:.2f}` | Buy: *{strike}*\n"
-            f"Spot SL: `{sl}` | Target: `{target}`\n\n"
-            f"• *EMA:* `9 ({ema9:.1f}) {' > ' if is_call else ' < '} 20 ({ema20:.1f})`\n"
-            f"• *ROC (12):* `{roc:.2f}%` | *RSI:* `{rsi:.1f}`\n"
-            f"• *MACD Hist:* `{macd_h:.2f}` | *ATR:* `{atr:.1f} pts`"
+            f"{emoji} NIFTY {direction} MOMENTUM (SLs Today: {daily_sl_count}/2)\n"
+            f"Spot: {spot:.2f} | Buy: {strike}\n"
+            f"Spot SL: {sl} | Target: {target}\n\n"
+            f"- EMA: 9 ({ema9:.1f}) {'>' if is_call else '<'} 20 ({ema20:.1f})\n"
+            f"- RSI (14): {rsi:.1f} ({'Rising' if is_call else 'Falling'})\n"
+            f"- MACD: {macd_l:.2f} {'>' if is_call else '<'} Signal {macd_s:.2f}\n"
+            f"- ATR (14): {atr:.1f} pts"
         )
         send_telegram_alert(msg)
     else:
-        print(f"No new signal. Current={current_signal}, Prev={prev_signal}")
+        print(f"No new signal. Daily SLs used: {daily_sl_count}/2")
 
 if __name__ == "__main__":
     run_check()
