@@ -118,19 +118,21 @@ def run_weekly_backtest():
             print(line)
             results.append(line)
 
+        
+
         if results:
-        wins = sum(1 for r in results if "Target Hit" in r)
-        losses = sum(1 for r in results if "SL Hit" in r)
-        closed = wins + losses
-        win_rate = round((wins / closed) * 100, 1) if closed > 0 else 0
-        header = (
+            wins = sum(1 for r in results if "Target Hit" in r)
+            losses = sum(1 for r in results if "SL Hit" in r)
+            closed = wins + losses
+            win_rate = round((wins / closed) * 100, 1) if closed > 0 else 0
+            header = (
             f"📊 5-Day Nifty Backtest ({len(results)} Signals)\n"
             f"✅ Wins: {wins} | ❌ Losses: {losses} | Win Rate: {win_rate}%\n\n"
-        )
-        report = header + "\n".join(results)
-    else:
-        report = "📊 5-Day Nifty Backtest: 0 fresh signals found."
-    send_telegram_alert(report)
+            )
+            report = header + "\n".join(results)
+            else:
+            report = "📊 5-Day Nifty Backtest: 0 fresh signals found."
+            send_telegram_alert(report)
 
 if __name__ == "__main__":
     run_weekly_backtest()
