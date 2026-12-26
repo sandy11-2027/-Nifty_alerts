@@ -34,16 +34,19 @@ def check_candle(row):
     spot = float(row["Close"])
     ema9, ema20 = float(row["EMA_9"]), float(row["EMA_20"])
     ema20_15m = float(row["EMA_20_15M"])
+    ema20_15m_prev = float(row["EMA_20_15M_PREV"])
     roc, rsi = float(row["ROC_12"]), float(row["RSI_14"])
     macd_l, macd_s, macd_h = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"]), float(row["MACD_HIST"])
     atr = float(row["ATR_14"])
     candle_size = float(row["High"] - row["Low"])
 
-    if pd.isna(ema20_15m) or not (15 <= atr <= 40) or candle_size > (2 * atr):
+    if pd.isna(ema20_15m) or pd.isna(ema20_15m_prev) or not (15 <= atr <= 40) or candle_size > (2 * atr):
         return ""
-    if (spot > ema9 > ema20) and (spot > ema20_15m) and (roc > 0.15) and (55 <= rsi <= 68) and (macd_l > macd_s and macd_h > 0):
+    # CALL: Above rising 15m 20 EMA
+    if (spot > ema9 > ema20) and (spot > ema20_15m) and (ema20_15m > ema20_15m_prev) and (roc > 0.15) and (55 <= rsi <= 68) and (macd_l > macd_s and macd_h > 0):
         return "CALL"
-    if (spot < ema9 < ema20) and (spot < ema20_15m) and (roc < -0.15) and (32 <= rsi <= 45) and (macd_l < macd_s and macd_h < 0):
+    # PUT: Below falling 15m 20 EMA
+    if (spot < ema9 < ema20) and (spot < ema20_15m) and (ema20_15m < ema20_15m_prev) and (roc < -0.15) and (32 <= rsi <= 45) and (macd_l < macd_s and macd_h < 0):
         return "PUT"
     return ""
 
@@ -58,10 +61,11 @@ def run_weekly_backtest():
 
     df.index = df.index.tz_convert(IST)
 
-    # Calculate 15-min 20 EMA and map cleanly back to 5-min candles (no lookahead)
+    # 15-min 20 EMA + Slope (shifted by 1 completed 15m bar to avoid lookahead)
     df_15m = df["Close"].resample("15min").last().dropna()
-    ema20_15m = ta.ema(df_15m, length=20).shift(1)
-    df["EMA_20_15M"] = ema20_15m.reindex(df.index, method="ffill")
+    ema15 = ta.ema(df_15m, length=20)
+    df["EMA_20_15M"] = ema15.shift(1).reindex(df.index, method="ffill")
+    df["EMA_20_15M_PREV"] = ema15.shift(2).reindex(df.index, method="ffill")
 
     # 5-min Indicators
     df["EMA_9"] = ta.ema(df["Close"], length=9)
@@ -76,15 +80,21 @@ def run_weekly_backtest():
     df["ATR_14"] = ta.atr(df["High"], df["Low"], df["Close"], length=14)
 
     df["SIGNAL"] = [check_candle(row) for _, row in df.iterrows()]
-    df["PREV_SIGNAL"] = df["SIGNAL"].shift(1).fillna("")
 
     results = []
     last_signal_time = {"CALL": None, "PUT": None}
+    armed = {"CALL": True, "PUT": True}  # Requires pullback to 20 EMA to re-arm
 
     for i in range(1, len(df)):
         row = df.iloc[i]
         ts = df.index[i]
         t = ts.time()
+
+        # Re-arm direction only after price pulls back to touch/cross 5-min 20 EMA
+        if float(row["Low"]) <= float(row["EMA_20"]):
+            armed["CALL"] = True
+        if float(row["High"]) >= float(row["EMA_20"]):
+            armed["PUT"] = True
 
         in_morning = datetime.time(9, 45) <= t <= datetime.time(11, 45)
         in_afternoon = datetime.time(13, 30) <= t <= datetime.time(14, 45)
@@ -92,14 +102,14 @@ def run_weekly_backtest():
             continue
 
         sig = row["SIGNAL"]
-        if sig != "" and sig != row["PREV_SIGNAL"]:
-            # 30-minute cooldown filter for same direction
+        if sig != "" and armed[sig]:
             if last_signal_time[sig] is not None:
                 mins_since = (ts - last_signal_time[sig]).total_seconds() / 60.0
                 if mins_since < 30:
                     continue
 
             last_signal_time[sig] = ts
+            armed[sig] = False  # Disarm until price resets at 20 EMA
             is_call = (sig == "CALL")
             spot = float(row["Close"])
             atr = float(row["ATR_14"])
@@ -139,12 +149,12 @@ def run_weekly_backtest():
         closed = wins + losses
         win_rate = round((wins / closed) * 100, 1) if closed > 0 else 0
         header = (
-            f"Upgraded 5-Day Nifty Backtest ({len(results)} Filtered Signals)\n"
+            f"Refined 5-Day Nifty Backtest ({len(results)} Filtered Signals)\n"
             f"Wins: {wins} | Losses: {losses} | Win Rate: {win_rate}%\n\n"
         )
         report = header + "\n".join(results)
     else:
-        report = "Upgraded 5-Day Nifty Backtest: 0 signals found."
+        report = "Refined 5-Day Nifty Backtest: 0 signals found."
 
     send_telegram_alert(report)
 
