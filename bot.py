@@ -30,17 +30,17 @@ def get_recommended_strike(spot_price, direction, weekday):
     opt_type = "CE" if direction == "CALL" else "PE"
     return f"{strike} {opt_type} ({tag})"
 
-def check_candle(row):
+def check_candle(row, orb_high, orb_low):
     spot = float(row["Close"])
     ema9, ema20 = float(row["EMA_9"]), float(row["EMA_20"])
     rsi, rsi_prev = float(row["RSI_14"]), float(row["RSI_PREV"])
     macd_l, macd_s = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"])
 
-    if pd.isna(rsi_prev):
+    if pd.isna(rsi_prev) or orb_high is None or orb_low is None:
         return ""
-    if (spot > ema9 > ema20) and (30 < rsi < 70) and (rsi > rsi_prev) and (macd_l > macd_s):
+    if (spot > ema9 > ema20) and (spot > orb_high) and (30 < rsi < 70) and (rsi > rsi_prev) and (macd_l > macd_s):
         return "CALL"
-    if (spot < ema9 < ema20) and (30 < rsi < 70) and (rsi < rsi_prev) and (macd_l < macd_s):
+    if (spot < ema9 < ema20) and (spot < orb_low) and (30 < rsi < 70) and (rsi < rsi_prev) and (macd_l < macd_s):
         return "PUT"
     return ""
 
@@ -52,7 +52,7 @@ def run_check():
 
     t = now_ist.time()
     in_morning = datetime.time(9, 45) <= t <= datetime.time(11, 45)
-    in_afternoon = datetime.time(13, 30) <= t <= datetime.time(14, 20)
+    in_afternoon = datetime.time(13, 45) <= t <= datetime.time(14, 20)
     if not (in_morning or in_afternoon):
         print("Outside trading session window.")
         return
@@ -77,13 +77,22 @@ def run_check():
     df["MACD_SIGNAL"] = macd["MACDs_12_26_9"]
     df["ATR_14"] = ta.atr(df["High"], df["Low"], df["Close"], length=14)
 
+    # Filter completed candles for today (exclude currently forming candle -1)
     today_df = df.iloc[:-1]
     today_df = today_df[today_df.index.date == now_ist.date()]
-    if len(today_df) < 2:
+    if len(today_df) < 4:
         return
+
+    # Calculate today's 09:15 - 09:30 Opening Range High & Low
+    orb_candles = today_df[(today_df.index.time >= datetime.time(9, 15)) & (today_df.index.time < datetime.time(9, 30))]
+    if orb_candles.empty:
+        return
+    orb_high = float(orb_candles["High"].max())
+    orb_low = float(orb_candles["Low"].min())
 
     last_signal_time = {"CALL": None, "PUT": None}
     armed = {"CALL": True, "PUT": True}
+    banned_dir = {"CALL": False, "PUT": False}
     daily_sl_count = 0
     open_trades = []
     triggered_today = None
@@ -94,17 +103,19 @@ def run_check():
         rt = ts.time()
         hi, lo = float(row["High"]), float(row["Low"])
 
-        # Track whether any earlier trade today hit SL or Target
+        # Track open trades to update daily SL count & same-direction ban
         still_open = []
         for tr in open_trades:
             if tr["dir"] == "CALL":
                 if lo <= tr["sl"]:
                     daily_sl_count += 1
+                    banned_dir["CALL"] = True
                 elif hi < tr["target"]:
                     still_open.append(tr)
             else:
                 if hi >= tr["sl"]:
                     daily_sl_count += 1
+                    banned_dir["PUT"] = True
                 elif lo > tr["target"]:
                     still_open.append(tr)
         open_trades = still_open
@@ -116,12 +127,12 @@ def run_check():
             armed["PUT"] = True
 
         m_win = datetime.time(9, 45) <= rt <= datetime.time(11, 45)
-        a_win = datetime.time(13, 30) <= rt <= datetime.time(14, 20)
+        a_win = datetime.time(13, 45) <= rt <= datetime.time(14, 20)
         if not (m_win or a_win) or daily_sl_count >= 2:
             continue
 
-        sig = check_candle(row)
-        if sig != "" and armed[sig]:
+        sig = check_candle(row, orb_high, orb_low)
+        if sig != "" and armed[sig] and not banned_dir[sig]:
             if last_signal_time[sig] is not None and (ts - last_signal_time[sig]).total_seconds() / 60.0 < 30:
                 continue
 
@@ -136,10 +147,10 @@ def run_check():
             open_trades.append({"dir": sig, "sl": sl, "target": target})
 
             if idx == len(today_df) - 1:
-                triggered_today = (sig, row, sl, target)
+                triggered_today = (sig, row, sl, target, orb_high, orb_low)
 
     if triggered_today:
-        direction, c, sl, target = triggered_today
+        direction, c, sl, target, orb_h, orb_l = triggered_today
         is_call = (direction == "CALL")
         emoji = "🟢" if is_call else "🔴"
 
@@ -151,9 +162,10 @@ def run_check():
         strike = get_recommended_strike(spot, direction, now_ist.weekday())
 
         msg = (
-            f"{emoji} NIFTY {direction} MOMENTUM (SLs Today: {daily_sl_count}/2)\n"
+            f"{emoji} NIFTY {direction} MOMENTUM (SLs: {daily_sl_count}/2)\n"
             f"Spot: {spot:.2f} | Buy: {strike}\n"
             f"Spot SL: {sl} | Target: {target}\n\n"
+            f"- ORB (15m): {orb_l:.1f} - {orb_h:.1f}\n"
             f"- EMA: 9 ({ema9:.1f}) {'>' if is_call else '<'} 20 ({ema20:.1f})\n"
             f"- RSI (14): {rsi:.1f} ({'Rising' if is_call else 'Falling'})\n"
             f"- MACD: {macd_l:.2f} {'>' if is_call else '<'} Signal {macd_s:.2f}\n"
