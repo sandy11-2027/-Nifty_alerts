@@ -30,24 +30,28 @@ def get_recommended_strike(spot_price, direction, weekday):
     opt_type = "CE" if direction == "CALL" else "PE"
     return f"{strike} {opt_type} ({tag})"
 
-def check_candle(row, orb_high, orb_low):
+def check_candle(row):
     spot = float(row["Close"])
     ema9, ema20 = float(row["EMA_9"]), float(row["EMA_20"])
-    rsi, rsi_prev = float(row["RSI_14"]), float(row["RSI_PREV"])
+    ema9_prev, ema20_prev = float(row["EMA_9_PREV"]), float(row["EMA_20_PREV"])
     macd_l, macd_s = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"])
-    adx = float(row["ADX_14"])
+    atr = float(row["ATR_14"])
 
-    if pd.isna(rsi_prev) or pd.isna(adx) or orb_high is None or orb_low is None:
+    if pd.isna(ema20_prev) or pd.isna(atr):
         return ""
 
-    # ADX > 18 filters out dead sideways chop without delaying early breakouts
-    if adx <= 18:
+    # Anti-Chop Filter 1: Minimum EMA ribbon spread (blocks tangled sideways EMAs)
+    ema_spread = abs(ema9 - ema20)
+    if ema_spread < (0.30 * atr):
         return ""
 
-    # Direct ORB breakout (no 0.35 * ATR buffer delay)
-    if (spot > ema9 > ema20) and (spot > orb_high) and (30 < rsi < 70) and (rsi > rsi_prev) and (macd_l > macd_s):
+    # Anti-Chop Filter 2: Both 9 EMA and 20 EMA must actively slope in trade direction
+    ema_rising = (ema9 > ema9_prev) and (ema20 > ema20_prev)
+    ema_falling = (ema9 < ema9_prev) and (ema20 < ema20_prev)
+
+    if (spot > ema9 > ema20) and ema_rising and (macd_l > macd_s):
         return "CALL"
-    if (spot < ema9 < ema20) and (spot < orb_low) and (30 < rsi < 70) and (rsi < rsi_prev) and (macd_l < macd_s):
+    if (spot < ema9 < ema20) and ema_falling and (macd_l < macd_s):
         return "PUT"
     return ""
 
@@ -64,24 +68,13 @@ def run_60day_backtest():
 
     df["EMA_9"] = ta.ema(df["Close"], length=9)
     df["EMA_20"] = ta.ema(df["Close"], length=20)
-    df["RSI_14"] = ta.rsi(df["Close"], length=14)
-    df["RSI_PREV"] = df["RSI_14"].shift(1)
+    df["EMA_9_PREV"] = df["EMA_9"].shift(1)
+    df["EMA_20_PREV"] = df["EMA_20"].shift(1)
 
     macd = ta.macd(df["Close"], fast=12, slow=26, signal=9)
     df["MACD_LINE"] = macd["MACD_12_26_9"]
     df["MACD_SIGNAL"] = macd["MACDs_12_26_9"]
     df["ATR_14"] = ta.atr(df["High"], df["Low"], df["Close"], length=14)
-
-    adx_df = ta.adx(df["High"], df["Low"], df["Close"], length=14)
-    df["ADX_14"] = adx_df["ADX_14"]
-
-    orb_levels = {}
-    for day, group in df.groupby(df.index.date):
-        orb_candles = group[(group.index.time >= datetime.time(9, 15)) & (group.index.time < datetime.time(9, 30))]
-        if not orb_candles.empty:
-            orb_levels[day] = (float(orb_candles["High"].max()), float(orb_candles["Low"].min()))
-        else:
-            orb_levels[day] = (None, None)
 
     results = []
     monthly_r = {}
@@ -118,8 +111,7 @@ def run_60day_backtest():
         if not (in_morning or in_afternoon) or daily_sl_count >= 2:
             continue
 
-        orb_high, orb_low = orb_levels.get(ts.date(), (None, None))
-        sig = check_candle(row, orb_high, orb_low)
+        sig = check_candle(row)
 
         if sig != "" and armed[sig] and not banned_dir[sig]:
             if last_signal_time[sig] is not None:
@@ -181,7 +173,7 @@ def run_60day_backtest():
         win_rate = round((wins / closed) * 100, 1) if closed > 0 else 0
         month_summary = " | ".join([f"{m}: {r:+.1f}R" for m, r in monthly_r.items()])
         header = (
-            f"60-Day Balanced Test (ADX>18, No Buffer: {len(results)} Signals)\n"
+            f"60-Day EMA+MACD Anti-Chop ({len(results)} Signals)\n"
             f"Wins: {wins} | Losses: {losses} | Win Rate: {win_rate}%\n"
             f"Net R-Multiple: {net_r:+.1f}R\n"
             f"By Month: {month_summary}\n\n"
@@ -189,7 +181,7 @@ def run_60day_backtest():
         )
         report = header + "\n".join(results[-20:])
     else:
-        report = "60-Day Balanced Test: 0 signals found."
+        report = "60-Day EMA+MACD Anti-Chop: 0 signals found."
 
     send_telegram_alert(report)
 
