@@ -35,22 +35,19 @@ def check_candle(row, orb_high, orb_low):
     ema9, ema20 = float(row["EMA_9"]), float(row["EMA_20"])
     rsi, rsi_prev = float(row["RSI_14"]), float(row["RSI_PREV"])
     macd_l, macd_s = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"])
-    atr = float(row["ATR_14"])
     adx = float(row["ADX_14"])
 
     if pd.isna(rsi_prev) or pd.isna(adx) or orb_high is None or orb_low is None:
         return ""
 
-    # Filter 1: ADX > 20 confirms a real trend (blocks flat sideways chop)
-    if adx <= 20:
+    # ADX > 18 filters out dead sideways chop without delaying early breakouts
+    if adx <= 18:
         return ""
 
-    # Filter 2: Require 0.35 * ATR buffer beyond ORB High/Low to avoid 2-point fakeouts
-    buffer = 0.35 * atr
-
-    if (spot > ema9 > ema20) and (spot > orb_high + buffer) and (30 < rsi < 70) and (rsi > rsi_prev) and (macd_l > macd_s):
+    # Direct ORB breakout (no 0.35 * ATR buffer delay)
+    if (spot > ema9 > ema20) and (spot > orb_high) and (30 < rsi < 70) and (rsi > rsi_prev) and (macd_l > macd_s):
         return "CALL"
-    if (spot < ema9 < ema20) and (spot < orb_low - buffer) and (30 < rsi < 70) and (rsi < rsi_prev) and (macd_l < macd_s):
+    if (spot < ema9 < ema20) and (spot < orb_low) and (30 < rsi < 70) and (rsi < rsi_prev) and (macd_l < macd_s):
         return "PUT"
     return ""
 
@@ -114,7 +111,6 @@ def run_60day_backtest():
         if float(row["High"]) >= float(row["EMA_20"]):
             armed["PUT"] = True
 
-        # Filter 3: On Thursday Expiry (weekday == 3), cut morning entries at 10:15 AM
         morning_end = datetime.time(10, 15) if weekday == 3 else datetime.time(11, 45)
         in_morning = datetime.time(9, 45) <= t <= morning_end
         in_afternoon = datetime.time(13, 45) <= t <= datetime.time(14, 20)
@@ -185,7 +181,7 @@ def run_60day_backtest():
         win_rate = round((wins / closed) * 100, 1) if closed > 0 else 0
         month_summary = " | ".join([f"{m}: {r:+.1f}R" for m, r in monthly_r.items()])
         header = (
-            f"60-Day High-Precision Test ({len(results)} Signals)\n"
+            f"60-Day Balanced Test (ADX>18, No Buffer: {len(results)} Signals)\n"
             f"Wins: {wins} | Losses: {losses} | Win Rate: {win_rate}%\n"
             f"Net R-Multiple: {net_r:+.1f}R\n"
             f"By Month: {month_summary}\n\n"
@@ -193,7 +189,7 @@ def run_60day_backtest():
         )
         report = header + "\n".join(results[-20:])
     else:
-        report = "60-Day High-Precision Test: 0 signals found."
+        report = "60-Day Balanced Test: 0 signals found."
 
     send_telegram_alert(report)
 
