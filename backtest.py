@@ -13,7 +13,7 @@ IST = pytz.timezone("Asia/Kolkata")
 def send_telegram_alert(message):
     host = ".".join(["api", "telegram", "org"])
     url = f"https://{host}/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message }
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message}
     res = requests.post(url, json=payload, timeout=10)
     print("Telegram response:", res.status_code, res.text)
 
