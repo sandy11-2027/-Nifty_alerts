@@ -30,22 +30,22 @@ def get_recommended_strike(spot_price, direction, weekday):
     opt_type = "CE" if direction == "CALL" else "PE"
     return f"{strike} {opt_type} ({tag})"
 
-def check_candle(row):
+def check_candle(row, orb_high, orb_low):
     spot = float(row["Close"])
     ema9, ema20 = float(row["EMA_9"]), float(row["EMA_20"])
     rsi, rsi_prev = float(row["RSI_14"]), float(row["RSI_PREV"])
     macd_l, macd_s = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"])
 
-    if pd.isna(rsi_prev):
+    if pd.isna(rsi_prev) or orb_high is None or orb_low is None:
         return ""
-    if (spot > ema9 > ema20) and (30 < rsi < 70) and (rsi > rsi_prev) and (macd_l > macd_s):
+    if (spot > ema9 > ema20) and (spot > orb_high) and (30 < rsi < 70) and (rsi > rsi_prev) and (macd_l > macd_s):
         return "CALL"
-    if (spot < ema9 < ema20) and (30 < rsi < 70) and (rsi < rsi_prev) and (macd_l < macd_s):
+    if (spot < ema9 < ema20) and (spot < orb_low) and (30 < rsi < 70) and (rsi < rsi_prev) and (macd_l < macd_s):
         return "PUT"
     return ""
 
-def run_20day_backtest():
-    df = yf.download("^NSEI", period="20d", interval="5m", progress=False)
+def run_60day_backtest():
+    df = yf.download("^NSEI", period="60d", interval="5m", progress=False)
     if df.empty:
         print("No data fetched.")
         return
@@ -65,11 +65,20 @@ def run_20day_backtest():
     df["MACD_SIGNAL"] = macd["MACDs_12_26_9"]
     df["ATR_14"] = ta.atr(df["High"], df["Low"], df["Close"], length=14)
 
-    df["SIGNAL"] = [check_candle(row) for _, row in df.iterrows()]
+    # Pre-calculate each day's 09:15 - 09:30 Opening Range High & Low
+    orb_levels = {}
+    for day, group in df.groupby(df.index.date):
+        orb_candles = group[(group.index.time >= datetime.time(9, 15)) & (group.index.time < datetime.time(9, 30))]
+        if not orb_candles.empty:
+            orb_levels[day] = (float(orb_candles["High"].max()), float(orb_candles["Low"].min()))
+        else:
+            orb_levels[day] = (None, None)
 
     results = []
+    monthly_r = {}
     last_signal_time = {"CALL": None, "PUT": None}
     armed = {"CALL": True, "PUT": True}
+    banned_dir = {"CALL": False, "PUT": False}
     current_day = None
     daily_sl_count = 0
     net_r = 0.0
@@ -78,10 +87,13 @@ def run_20day_backtest():
         row = df.iloc[i]
         ts = df.index[i]
         t = ts.time()
+        month_key = ts.strftime("%b %Y")
+        monthly_r.setdefault(month_key, 0.0)
 
         if ts.date() != current_day:
             current_day = ts.date()
             armed = {"CALL": True, "PUT": True}
+            banned_dir = {"CALL": False, "PUT": False}
             daily_sl_count = 0
 
         if float(row["Low"]) <= float(row["EMA_20"]):
@@ -90,12 +102,14 @@ def run_20day_backtest():
             armed["PUT"] = True
 
         in_morning = datetime.time(9, 45) <= t <= datetime.time(11, 45)
-        in_afternoon = datetime.time(13, 30) <= t <= datetime.time(14, 20)
+        in_afternoon = datetime.time(13, 45) <= t <= datetime.time(14, 20)
         if not (in_morning or in_afternoon) or daily_sl_count >= 2:
             continue
 
-        sig = row["SIGNAL"]
-        if sig != "" and armed[sig]:
+        orb_high, orb_low = orb_levels.get(ts.date(), (None, None))
+        sig = check_candle(row, orb_high, orb_low)
+
+        if sig != "" and armed[sig] and not banned_dir[sig]:
             if last_signal_time[sig] is not None:
                 if (ts - last_signal_time[sig]).total_seconds() / 60.0 < 30:
                     continue
@@ -121,21 +135,27 @@ def run_20day_backtest():
                     if lo <= sl:
                         outcome = "SL Hit (-1R)"
                         net_r -= 1.0
+                        monthly_r[month_key] -= 1.0
                         daily_sl_count += 1
+                        banned_dir[sig] = True
                         break
                     if hi >= target:
                         outcome = f"Target Hit (+{r_reward}R)"
                         net_r += r_reward
+                        monthly_r[month_key] += r_reward
                         break
                 else:
                     if hi >= sl:
                         outcome = "SL Hit (-1R)"
                         net_r -= 1.0
+                        monthly_r[month_key] -= 1.0
                         daily_sl_count += 1
+                        banned_dir[sig] = True
                         break
                     if lo <= target:
                         outcome = f"Target Hit (+{r_reward}R)"
                         net_r += r_reward
+                        monthly_r[month_key] += r_reward
                         break
 
             line = f"- {ts.strftime('%b %d %H:%M')} {sig} | {spot:.0f} | {strike} -> {outcome}"
@@ -147,16 +167,19 @@ def run_20day_backtest():
         losses = sum(1 for r in results if "SL Hit" in r)
         closed = wins + losses
         win_rate = round((wins / closed) * 100, 1) if closed > 0 else 0
+        month_summary = " | ".join([f"{m}: {r:+.1f}R" for m, r in monthly_r.items()])
         header = (
-            f"20-Day Test (RSI 30/70 + MACD Cross + Max 2 SL: {len(results)} Signals)\n"
+            f"60-Day Nifty Backtest ({len(results)} Signals)\n"
             f"Wins: {wins} | Losses: {losses} | Win Rate: {win_rate}%\n"
-            f"Net R-Multiple: {net_r:+.1f}R\n\n"
+            f"Net R-Multiple: {net_r:+.1f}R\n"
+            f"By Month: {month_summary}\n\n"
+            f"Last 20 Trades:\n"
         )
-        report = header + "\n".join(results[-25:])
+        report = header + "\n".join(results[-20:])
     else:
-        report = "20-Day Test: 0 signals found."
+        report = "60-Day Nifty Backtest: 0 signals found."
 
     send_telegram_alert(report)
 
 if __name__ == "__main__":
-    run_20day_backtest()
+    run_60day_backtest()
