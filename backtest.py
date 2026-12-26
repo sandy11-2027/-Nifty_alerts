@@ -33,13 +33,14 @@ def get_recommended_strike(spot_price, direction, weekday):
 def check_candle(row):
     spot = float(row["Close"])
     ema9, ema20 = float(row["EMA_9"]), float(row["EMA_20"])
-    rsi = float(row["RSI_14"])
-    macd_l, macd_s, macd_h = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"]), float(row["MACD_HIST"])
+    rsi, rsi_prev = float(row["RSI_14"]), float(row["RSI_PREV"])
+    macd_l, macd_s = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"])
 
-    # Only EMA + RSI + MACD checks (No ROC, No ATR entry filter)
-    if (spot > ema9 > ema20) and (55 <= rsi <= 68) and (macd_l > macd_s and macd_h > 0):
+    if pd.isna(rsi_prev):
+        return ""
+    if (spot > ema9 > ema20) and (30 < rsi < 70) and (rsi > rsi_prev) and (macd_l > macd_s):
         return "CALL"
-    if (spot < ema9 < ema20) and (32 <= rsi <= 45) and (macd_l < macd_s and macd_h < 0):
+    if (spot < ema9 < ema20) and (30 < rsi < 70) and (rsi < rsi_prev) and (macd_l < macd_s):
         return "PUT"
     return ""
 
@@ -57,12 +58,12 @@ def run_20day_backtest():
     df["EMA_9"] = ta.ema(df["Close"], length=9)
     df["EMA_20"] = ta.ema(df["Close"], length=20)
     df["RSI_14"] = ta.rsi(df["Close"], length=14)
+    df["RSI_PREV"] = df["RSI_14"].shift(1)
 
     macd = ta.macd(df["Close"], fast=12, slow=26, signal=9)
     df["MACD_LINE"] = macd["MACD_12_26_9"]
     df["MACD_SIGNAL"] = macd["MACDs_12_26_9"]
-    df["MACD_HIST"] = macd["MACDh_12_26_9"]
-    df["ATR_14"] = ta.atr(df["High"], df["Low"], df["Close"], length=14)  # Kept only for SL/Target sizing
+    df["ATR_14"] = ta.atr(df["High"], df["Low"], df["Close"], length=14)
 
     df["SIGNAL"] = [check_candle(row) for _, row in df.iterrows()]
 
@@ -70,6 +71,7 @@ def run_20day_backtest():
     last_signal_time = {"CALL": None, "PUT": None}
     armed = {"CALL": True, "PUT": True}
     current_day = None
+    daily_sl_count = 0
     net_r = 0.0
 
     for i in range(1, len(df)):
@@ -80,6 +82,7 @@ def run_20day_backtest():
         if ts.date() != current_day:
             current_day = ts.date()
             armed = {"CALL": True, "PUT": True}
+            daily_sl_count = 0
 
         if float(row["Low"]) <= float(row["EMA_20"]):
             armed["CALL"] = True
@@ -88,7 +91,7 @@ def run_20day_backtest():
 
         in_morning = datetime.time(9, 45) <= t <= datetime.time(11, 45)
         in_afternoon = datetime.time(13, 30) <= t <= datetime.time(14, 20)
-        if not (in_morning or in_afternoon):
+        if not (in_morning or in_afternoon) or daily_sl_count >= 2:
             continue
 
         sig = row["SIGNAL"]
@@ -118,6 +121,7 @@ def run_20day_backtest():
                     if lo <= sl:
                         outcome = "SL Hit (-1R)"
                         net_r -= 1.0
+                        daily_sl_count += 1
                         break
                     if hi >= target:
                         outcome = f"Target Hit (+{r_reward}R)"
@@ -127,6 +131,7 @@ def run_20day_backtest():
                     if hi >= sl:
                         outcome = "SL Hit (-1R)"
                         net_r -= 1.0
+                        daily_sl_count += 1
                         break
                     if lo <= target:
                         outcome = f"Target Hit (+{r_reward}R)"
@@ -143,13 +148,13 @@ def run_20day_backtest():
         closed = wins + losses
         win_rate = round((wins / closed) * 100, 1) if closed > 0 else 0
         header = (
-            f"20-Day Test (EMA+RSI+MACD Only: {len(results)} Signals)\n"
+            f"20-Day Test (RSI 30/70 + MACD Cross + Max 2 SL: {len(results)} Signals)\n"
             f"Wins: {wins} | Losses: {losses} | Win Rate: {win_rate}%\n"
             f"Net R-Multiple: {net_r:+.1f}R\n\n"
         )
         report = header + "\n".join(results[-25:])
     else:
-        report = "20-Day Test (EMA+RSI+MACD Only): 0 signals found."
+        report = "20-Day Test: 0 signals found."
 
     send_telegram_alert(report)
 
