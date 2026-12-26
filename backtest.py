@@ -130,7 +130,7 @@ def run_weekly_backtest():
             f"✅ Wins: {wins} | ❌ Losses: {losses} | Win Rate: {win_rate}%\n\n"
             )
             report = header + "\n".join(results)
-            else:
+        else:
             report = "📊 5-Day Nifty Backtest: 0 fresh signals found."
             send_telegram_alert(report)
 
