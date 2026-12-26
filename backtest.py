@@ -13,11 +13,9 @@ IST = pytz.timezone("Asia/Kolkata")
 def send_telegram_alert(message):
     host = ".".join(["api", "telegram", "org"])
     url = f"https://{host}/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    for i in range(0, len(message), 3500):
-        chunk = message[i:i + 3500]
-        payload = {"chat_id": TELEGRAM_CHAT_ID, "text": chunk}
-        res = requests.post(url, json=payload, timeout=10)
-        print("Telegram response:", res.status_code)
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message[:3800]}
+    res = requests.post(url, json=payload, timeout=10)
+    print("Telegram response:", res.status_code, res.text)
 
 def get_recommended_strike(spot_price, direction, weekday):
     atm_strike = round(spot_price / 50) * 50
@@ -41,12 +39,12 @@ def check_candle(row):
     candle_size = float(row["High"] - row["Low"])
 
     if not (15 <= atr <= 40) or candle_size > (2 * atr):
-        return None
+        return ""
     if (spot > ema9 > ema20) and (roc > 0.15) and (55 <= rsi <= 70) and (macd_l > macd_s and macd_h > 0):
         return "CALL"
     if (spot < ema9 < ema20) and (roc < -0.15) and (30 <= rsi <= 45) and (macd_l < macd_s and macd_h < 0):
         return "PUT"
-    return None
+    return ""
 
 def run_weekly_backtest():
     df = yf.download("^NSEI", period="5d", interval="5m", progress=False)
@@ -71,7 +69,7 @@ def run_weekly_backtest():
     df["ATR_14"] = ta.atr(df["High"], df["Low"], df["Close"], length=14)
 
     df["SIGNAL"] = [check_candle(row) for _, row in df.iterrows()]
-    df["PREV_SIGNAL"] = df["SIGNAL"].shift(1)
+    df["PREV_SIGNAL"] = df["SIGNAL"].shift(1).fillna("")
 
     results = []
     for i in range(1, len(df)):
@@ -85,7 +83,7 @@ def run_weekly_backtest():
             continue
 
         sig = row["SIGNAL"]
-        if sig and sig != row["PREV_SIGNAL"]:
+        if sig != "" and sig != row["PREV_SIGNAL"]:
             is_call = (sig == "CALL")
             spot = float(row["Close"])
             atr = float(row["ATR_14"])
@@ -93,47 +91,44 @@ def run_weekly_backtest():
             target = round(spot + (3.0 * atr), 2) if is_call else round(spot - (3.0 * atr), 2)
             strike = get_recommended_strike(spot, sig, ts.weekday())
 
-            # Check remaining candles on the same day to see if Target or SL hit first
             same_day_rest = df.iloc[i+1:]
             same_day_rest = same_day_rest[same_day_rest.index.date == ts.date()]
-            outcome = "⏳ Open at Close"
+            outcome = "Open at Close"
             for _, future_row in same_day_rest.iterrows():
                 hi, lo = float(future_row["High"]), float(future_row["Low"])
                 if is_call:
                     if lo <= sl:
-                        outcome = "❌ SL Hit"
+                        outcome = "SL Hit"
                         break
                     if hi >= target:
-                        outcome = "✅ Target Hit"
+                        outcome = "Target Hit"
                         break
                 else:
                     if hi >= sl:
-                        outcome = "❌ SL Hit"
+                        outcome = "SL Hit"
                         break
                     if lo <= target:
-                        outcome = "✅ Target Hit"
+                        outcome = "Target Hit"
                         break
 
-            line = f"• `{ts.strftime('%b %d %H:%M')}` *{sig}* | Spot `{spot:.0f}` | `{strike}` → *{outcome}*"
+            line = f"- {ts.strftime('%b %d %H:%M')} {sig} | Spot {spot:.0f} | {strike} -> {outcome}"
             print(line)
             results.append(line)
 
-        
+    if results:
+        wins = sum(1 for r in results if "Target Hit" in r)
+        losses = sum(1 for r in results if "SL Hit" in r)
+        closed = wins + losses
+        win_rate = round((wins / closed) * 100, 1) if closed > 0 else 0
+        header = (
+            f"5-Day Nifty Backtest ({len(results)} Fresh Signals)\n"
+            f"Wins: {wins} | Losses: {losses} | Win Rate: {win_rate}%\n\n"
+        )
+        report = header + "\n".join(results)
+    else:
+        report = "5-Day Nifty Backtest: 0 fresh signals found."
 
-        if results:
-            wins = sum(1 for r in results if "Target Hit" in r)
-            losses = sum(1 for r in results if "SL Hit" in r)
-            closed = wins + losses
-            win_rate = round((wins / closed) * 100, 1) if closed > 0 else 0
-            header = (
-            f"📊 5-Day Nifty Backtest ({len(results)} Signals)\n"
-            f"✅ Wins: {wins} | ❌ Losses: {losses} | Win Rate: {win_rate}%\n\n"
-            )
-            report = header + "\n".join(results)
-        else:
-            report = "📊 5-Day Nifty Backtest: 0 fresh signals found."
-            send_telegram_alert(report)
+    send_telegram_alert(report)
 
 if __name__ == "__main__":
     run_weekly_backtest()
-
