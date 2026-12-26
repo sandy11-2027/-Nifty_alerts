@@ -33,16 +33,13 @@ def get_recommended_strike(spot_price, direction, weekday):
 def check_candle(row):
     spot = float(row["Close"])
     ema9, ema20 = float(row["EMA_9"]), float(row["EMA_20"])
-    roc, rsi = float(row["ROC_12"]), float(row["RSI_14"])
+    rsi = float(row["RSI_14"])
     macd_l, macd_s, macd_h = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"]), float(row["MACD_HIST"])
-    atr = float(row["ATR_14"])
-    candle_size = float(row["High"] - row["Low"])
 
-    if not (15 <= atr <= 40) or candle_size > (2 * atr):
-        return ""
-    if (spot > ema9 > ema20) and (roc > 0.15) and (55 <= rsi <= 68) and (macd_l > macd_s and macd_h > 0):
+    # Only EMA + RSI + MACD checks (No ROC, No ATR entry filter)
+    if (spot > ema9 > ema20) and (55 <= rsi <= 68) and (macd_l > macd_s and macd_h > 0):
         return "CALL"
-    if (spot < ema9 < ema20) and (roc < -0.15) and (32 <= rsi <= 45) and (macd_l < macd_s and macd_h < 0):
+    if (spot < ema9 < ema20) and (32 <= rsi <= 45) and (macd_l < macd_s and macd_h < 0):
         return "PUT"
     return ""
 
@@ -59,14 +56,13 @@ def run_20day_backtest():
 
     df["EMA_9"] = ta.ema(df["Close"], length=9)
     df["EMA_20"] = ta.ema(df["Close"], length=20)
-    df["ROC_12"] = ta.roc(df["Close"], length=12)
     df["RSI_14"] = ta.rsi(df["Close"], length=14)
 
     macd = ta.macd(df["Close"], fast=12, slow=26, signal=9)
     df["MACD_LINE"] = macd["MACD_12_26_9"]
     df["MACD_SIGNAL"] = macd["MACDs_12_26_9"]
     df["MACD_HIST"] = macd["MACDh_12_26_9"]
-    df["ATR_14"] = ta.atr(df["High"], df["Low"], df["Close"], length=14)
+    df["ATR_14"] = ta.atr(df["High"], df["Low"], df["Close"], length=14)  # Kept only for SL/Target sizing
 
     df["SIGNAL"] = [check_candle(row) for _, row in df.iterrows()]
 
@@ -81,12 +77,10 @@ def run_20day_backtest():
         ts = df.index[i]
         t = ts.time()
 
-        # Reset armed state at the start of each new trading day
         if ts.date() != current_day:
             current_day = ts.date()
             armed = {"CALL": True, "PUT": True}
 
-        # Re-arm only after price pulls back to touch/cross 20 EMA
         if float(row["Low"]) <= float(row["EMA_20"]):
             armed["CALL"] = True
         if float(row["High"]) >= float(row["EMA_20"]):
@@ -149,14 +143,13 @@ def run_20day_backtest():
         closed = wins + losses
         win_rate = round((wins / closed) * 100, 1) if closed > 0 else 0
         header = (
-            f"20-Day Nifty Backtest ({len(results)} Signals)\n"
+            f"20-Day Test (EMA+RSI+MACD Only: {len(results)} Signals)\n"
             f"Wins: {wins} | Losses: {losses} | Win Rate: {win_rate}%\n"
             f"Net R-Multiple: {net_r:+.1f}R\n\n"
         )
-        # Show summary + most recent 25 trades so Telegram message stays clean
         report = header + "\n".join(results[-25:])
     else:
-        report = "20-Day Nifty Backtest: 0 signals found."
+        report = "20-Day Test (EMA+RSI+MACD Only): 0 signals found."
 
     send_telegram_alert(report)
 
