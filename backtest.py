@@ -10,14 +10,12 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 IST = pytz.timezone("Asia/Kolkata")
 
-
 def send_telegram_alert(message):
     host = ".".join(["api", "telegram", "org"])
     url = f"https://{host}/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message[:3800]}
     res = requests.post(url, json=payload, timeout=10)
     print("Telegram response:", res.status_code, res.text)
-
 
 def get_recommended_strike(spot_price, direction, weekday):
     atm_strike = round(spot_price / 50) * 50
@@ -31,7 +29,6 @@ def get_recommended_strike(spot_price, direction, weekday):
     strike = atm_strike - step if direction == "CALL" else atm_strike + step
     opt_type = "CE" if direction == "CALL" else "PE"
     return f"{strike} {opt_type} ({tag})"
-
 
 def check_candle(row):
     open_p = float(row["Open"])
@@ -51,13 +48,13 @@ def check_candle(row):
     if pd.isna(ema50_prev) or pd.isna(atr):
         return ""
 
-    # 1. Zero-lag EMA 9/20 slope velocity + EMA 50 directional slope
+    # 1. Zero-lag EMA 9/20 velocity + non-opposing EMA 50 slope (allows box breakouts like Dec 22 11:35)
     min_slope = 0.04 * atr
-    ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev) and (ema50 > ema50_prev)
-    ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev) and (ema50 < ema50_prev)
+    ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev) and (ema50 >= ema50_prev)
+    ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev) and (ema50 <= ema50_prev)
 
-    # 2. Overextension cap: avoid chasing moves stretched > 1.2 ATR away from EMA 20
-    not_overextended = abs(spot - ema20) <= (1.2 * atr)
+    # 2. Relaxed overextension cap (1.8 ATR): allows strong morning impulse waves like Dec 22 09:40
+    not_overextended = abs(spot - ema20) <= (1.8 * atr)
 
     # 3. Solid trigger candle body (>= 40% of candle range)
     candle_range = high_p - low_p
@@ -88,7 +85,6 @@ def check_candle(row):
         return "PUT"
 
     return ""
-
 
 def run_60day_backtest():
     df = yf.download("^NSEI", period="60d", interval="5m", progress=False)
@@ -145,7 +141,7 @@ def run_60day_backtest():
         if float(row["High"]) >= float(row["EMA_9"]):
             armed["PUT"] = True
 
-        # Updated session window: 09:40 to 14:20 IST across all weekdays (synced with live bot.py)
+        # Session window: 09:40 to 14:20 IST across all weekdays (synced with live bot.py)
         in_session = datetime.time(9, 40) <= t <= datetime.time(14, 20)
         if not in_session or daily_sl_count >= 2 or daily_trade_count >= 3:
             continue
@@ -226,7 +222,5 @@ def run_60day_backtest():
 
     send_telegram_alert(report)
 
-
 if __name__ == "__main__":
     run_60day_backtest()
-
