@@ -10,12 +10,14 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 IST = pytz.timezone("Asia/Kolkata")
 
+
 def send_telegram_alert(message):
     host = ".".join(["api", "telegram", "org"])
     url = f"https://{host}/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message[:3800]}
     res = requests.post(url, json=payload, timeout=10)
     print("Telegram response:", res.status_code, res.text)
+
 
 def get_recommended_strike(spot_price, direction, weekday):
     atm_strike = round(spot_price / 50) * 50
@@ -30,39 +32,63 @@ def get_recommended_strike(spot_price, direction, weekday):
     opt_type = "CE" if direction == "CALL" else "PE"
     return f"{strike} {opt_type} ({tag})"
 
+
 def check_candle(row):
     open_p = float(row["Open"])
     high_p = float(row["High"])
     low_p = float(row["Low"])
     spot = float(row["Close"])
 
-    ema9, ema20 = float(row["EMA_9"]), float(row["EMA_20"])
-    ema50 = float(row["EMA_50"])
-    ema9_prev, ema20_prev = float(row["EMA_9_PREV"]), float(row["EMA_20_PREV"])
+    ema9, ema20, ema50 = float(row["EMA_9"]), float(row["EMA_20"]), float(row["EMA_50"])
+    ema9_prev, ema20_prev, ema50_prev = (
+        float(row["EMA_9_PREV"]),
+        float(row["EMA_20_PREV"]),
+        float(row["EMA_50_PREV"]),
+    )
     macd_l, macd_s = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"])
     atr = float(row["ATR_14"])
 
-    if pd.isna(ema50) or pd.isna(atr):
+    if pd.isna(ema50_prev) or pd.isna(atr):
         return ""
 
-    # 1. Zero-lag EMA 9/20 slope velocity (blocks flat drift without delaying entries)
+    # 1. Zero-lag EMA 9/20 slope velocity + EMA 50 directional slope (blocks flat drift & dead-cat bounces)
     min_slope = 0.04 * atr
-    ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev)
-    ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev)
+    ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev) and (ema50 > ema50_prev)
+    ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev) and (ema50 < ema50_prev)
 
-    # 2. Solid trigger candle body (>= 40% of candle range)
+    # 2. Overextension cap: avoid chasing moves stretched > 1.2 ATR away from EMA 20
+    not_overextended = abs(spot - ema20) <= (1.2 * atr)
+
+    # 3. Solid trigger candle body (>= 40% of candle range)
     candle_range = high_p - low_p
     if candle_range <= 0:
         return ""
     strong_bull_body = (spot - open_p) >= (0.40 * candle_range)
     strong_bear_body = (open_p - spot) >= (0.40 * candle_range)
 
-    # 3. Direct Confluence: EMA 50 intraday trend + 9/20 EMA alignment + MACD Line/Signal + Solid Candle
-    if (spot > ema50) and (spot > ema9 > ema20) and ema_rising and (macd_l > macd_s) and strong_bull_body:
+    # 4. Full Chart-Verified Confluence
+    if (
+        (spot > ema50)
+        and (spot > ema9 > ema20)
+        and ema_rising
+        and (macd_l > macd_s)
+        and strong_bull_body
+        and not_overextended
+    ):
         return "CALL"
-    if (spot < ema50) and (spot < ema9 < ema20) and ema_falling and (macd_l < macd_s) and strong_bear_body:
+
+    if (
+        (spot < ema50)
+        and (spot < ema9 < ema20)
+        and ema_falling
+        and (macd_l < macd_s)
+        and strong_bear_body
+        and not_overextended
+    ):
         return "PUT"
+
     return ""
+
 
 def run_60day_backtest():
     df = yf.download("^NSEI", period="60d", interval="5m", progress=False)
@@ -78,8 +104,10 @@ def run_60day_backtest():
     df["EMA_9"] = ta.ema(df["Close"], length=9)
     df["EMA_20"] = ta.ema(df["Close"], length=20)
     df["EMA_50"] = ta.ema(df["Close"], length=50)
+
     df["EMA_9_PREV"] = df["EMA_9"].shift(1)
     df["EMA_20_PREV"] = df["EMA_20"].shift(1)
+    df["EMA_50_PREV"] = df["EMA_50"].shift(1)
 
     macd = ta.macd(df["Close"], fast=12, slow=26, signal=9)
     df["MACD_LINE"] = macd["MACD_12_26_9"]
@@ -117,13 +145,12 @@ def run_60day_backtest():
         if float(row["High"]) >= float(row["EMA_9"]):
             armed["PUT"] = True
 
-        in_session = datetime.time(9, 30) <= t <= datetime.time(14, 45)
-
+        # Chart-verified session: 09:40 to 14:45 IST across all weekdays
+        in_session = datetime.time(9, 40) <= t <= datetime.time(14, 45)
         if not in_session or daily_sl_count >= 2 or daily_trade_count >= 3:
             continue
 
         sig = check_candle(row)
-
         if sig != "" and armed[sig] and not banned_dir[sig]:
             if last_signal_time[sig] is not None:
                 if (ts - last_signal_time[sig]).total_seconds() / 60.0 < 15:
@@ -132,7 +159,7 @@ def run_60day_backtest():
             last_signal_time[sig] = ts
             armed[sig] = False
             daily_trade_count += 1
-            is_call = (sig == "CALL")
+            is_call = sig == "CALL"
             spot = float(row["Close"])
             atr = float(row["ATR_14"])
 
@@ -144,7 +171,7 @@ def run_60day_backtest():
             target = round(spot + (target_mult * atr), 2) if is_call else round(spot - (target_mult * atr), 2)
             strike = get_recommended_strike(spot, sig, weekday)
 
-            same_day_rest = df.iloc[i+1:]
+            same_day_rest = df.iloc[i + 1 :]
             same_day_rest = same_day_rest[same_day_rest.index.date == ts.date()]
             outcome = "Open at Close"
             for _, future_row in same_day_rest.iterrows():
@@ -187,7 +214,7 @@ def run_60day_backtest():
         win_rate = round((wins / closed) * 100, 1) if closed > 0 else 0
         month_summary = " | ".join([f"{m}: {r:+.1f}R" for m, r in monthly_r.items()])
         header = (
-            f"60-Day EMA50 + EMA9/20 + MACD ({len(results)} Signals)\n"
+            f"60-Day Refined EMA50 + EMA9/20 + MACD ({len(results)} Signals)\n"
             f"Wins: {wins} | Losses: {losses} | Win Rate: {win_rate}%\n"
             f"Net R-Multiple: {net_r:+.1f}R\n"
             f"By Month: {month_summary}\n\n"
@@ -195,9 +222,10 @@ def run_60day_backtest():
         )
         report = header + "\n".join(results[-20:])
     else:
-        report = "60-Day EMA50 + EMA9/20 + MACD: 0 signals found."
+        report = "60-Day Refined EMA50 + EMA9/20 + MACD: 0 signals found."
 
     send_telegram_alert(report)
+
 
 if __name__ == "__main__":
     run_60day_backtest()
