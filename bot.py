@@ -10,14 +10,12 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 IST = pytz.timezone("Asia/Kolkata")
 
-
 def send_telegram_alert(message):
     host = ".".join(["api", "telegram", "org"])
     url = f"https://{host}/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message[:3800]}
     res = requests.post(url, json=payload, timeout=10)
     print("Telegram response:", res.status_code, res.text)
-
 
 def get_recommended_strike(spot_price, direction, weekday):
     atm_strike = round(spot_price / 50) * 50
@@ -31,7 +29,6 @@ def get_recommended_strike(spot_price, direction, weekday):
     strike = atm_strike - step if direction == "CALL" else atm_strike + step
     opt_type = "CE" if direction == "CALL" else "PE"
     return f"{strike} {opt_type} ({tag})"
-
 
 def check_candle(row):
     open_p = float(row["Open"])
@@ -51,13 +48,13 @@ def check_candle(row):
     if pd.isna(ema50_prev) or pd.isna(atr):
         return ""
 
-    # 1. Zero-lag EMA 9/20 slope velocity + EMA 50 directional slope
+    # 1. Zero-lag EMA 9/20 velocity + non-opposing EMA 50 slope (allows box breakouts like Dec 22 11:35)
     min_slope = 0.04 * atr
-    ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev) and (ema50 > ema50_prev)
-    ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev) and (ema50 < ema50_prev)
+    ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev) and (ema50 >= ema50_prev)
+    ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev) and (ema50 <= ema50_prev)
 
-    # 2. Overextension cap: avoid chasing moves stretched > 1.2 ATR away from EMA 20
-    not_overextended = abs(spot - ema20) <= (1.2 * atr)
+    # 2. Relaxed overextension cap (1.8 ATR): allows strong morning impulse waves like Dec 22 09:40
+    not_overextended = abs(spot - ema20) <= (1.8 * atr)
 
     # 3. Solid trigger candle body (>= 40% of candle range)
     candle_range = high_p - low_p
@@ -89,7 +86,6 @@ def check_candle(row):
 
     return ""
 
-
 def run_check():
     now_ist = datetime.datetime.now(IST)
     weekday = now_ist.weekday()
@@ -97,7 +93,7 @@ def run_check():
         print("Weekend - market closed.")
         return
 
-    # Live Nifty session check: Monday to Friday, 09:40 to 14:25 IST (gives buffer for 14:20 candle close)
+    # Live Nifty session check: Monday to Friday, 09:40 to 14:25 IST (buffer for 14:20 candle close)
     t = now_ist.time()
     if not (datetime.time(9, 40) <= t <= datetime.time(14, 25)):
         print("Outside trading session window (09:40 - 14:25 IST).")
@@ -217,7 +213,7 @@ def run_check():
             f"Trade: #{daily_trade_count}/3 | SLs: {daily_sl_count}/2\n"
             f"Spot: {spot:.2f} | Buy: {strike}\n"
             f"Spot SL: {sl} (-1R) | Target: {target} (+{r_reward}R)\n\n"
-            f"- EMA 50 Trend: {ema50:.1f} ({'Rising' if is_call else 'Falling'})\n"
+            f"- EMA 50 Trend: {ema50:.1f} ({'Rising/Flat' if is_call else 'Falling/Flat'})\n"
             f"- EMA 9/20: {ema9:.1f} {'>' if is_call else '<'} {ema20:.1f}\n"
             f"- MACD: {macd_l:.2f} {'>' if is_call else '<'} Signal {macd_s:.2f}\n"
             f"- ATR (14): {atr:.1f} pts"
@@ -228,7 +224,6 @@ def run_check():
             f"No new signal at {today_df.index[-1].strftime('%H:%M')} IST. "
             f"Trades today: {daily_trade_count}/3 | SLs: {daily_sl_count}/2"
         )
-
 
 if __name__ == "__main__":
     run_check()
