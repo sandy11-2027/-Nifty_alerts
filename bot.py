@@ -10,12 +10,14 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 IST = pytz.timezone("Asia/Kolkata")
 
+
 def send_telegram_alert(message):
     host = ".".join(["api", "telegram", "org"])
     url = f"https://{host}/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message[:3800]}
     res = requests.post(url, json=payload, timeout=10)
     print("Telegram response:", res.status_code, res.text)
+
 
 def get_recommended_strike(spot_price, direction, weekday):
     atm_strike = round(spot_price / 50) * 50
@@ -30,22 +32,63 @@ def get_recommended_strike(spot_price, direction, weekday):
     opt_type = "CE" if direction == "CALL" else "PE"
     return f"{strike} {opt_type} ({tag})"
 
-def check_candle(row, orb_high, orb_low):
-    spot = float(row["Close"])
-    ema9, ema20 = float(row["EMA_9"]), float(row["EMA_20"])
-    rsi, rsi_prev = float(row["RSI_14"]), float(row["RSI_PREV"])
-    macd_l, macd_s = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"])
-    adx = float(row["ADX_14"])
 
-    if pd.isna(rsi_prev) or pd.isna(adx) or orb_high is None or orb_low is None:
+def check_candle(row):
+    open_p = float(row["Open"])
+    high_p = float(row["High"])
+    low_p = float(row["Low"])
+    spot = float(row["Close"])
+
+    ema9, ema20, ema50 = float(row["EMA_9"]), float(row["EMA_20"]), float(row["EMA_50"])
+    ema9_prev, ema20_prev, ema50_prev = (
+        float(row["EMA_9_PREV"]),
+        float(row["EMA_20_PREV"]),
+        float(row["EMA_50_PREV"]),
+    )
+    macd_l, macd_s = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"])
+    atr = float(row["ATR_14"])
+
+    if pd.isna(ema50_prev) or pd.isna(atr):
         return ""
-    if adx <= 18:
+
+    # 1. Zero-lag EMA 9/20 slope velocity + EMA 50 directional slope
+    min_slope = 0.04 * atr
+    ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev) and (ema50 > ema50_prev)
+    ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev) and (ema50 < ema50_prev)
+
+    # 2. Overextension cap: avoid chasing moves stretched > 1.2 ATR away from EMA 20
+    not_overextended = abs(spot - ema20) <= (1.2 * atr)
+
+    # 3. Solid trigger candle body (>= 40% of candle range)
+    candle_range = high_p - low_p
+    if candle_range <= 0:
         return ""
-    if (spot > ema9 > ema20) and (spot > orb_high) and (30 < rsi < 70) and (rsi > rsi_prev) and (macd_l > macd_s):
+    strong_bull_body = (spot - open_p) >= (0.40 * candle_range)
+    strong_bear_body = (open_p - spot) >= (0.40 * candle_range)
+
+    # 4. Full Chart-Verified Confluence
+    if (
+        (spot > ema50)
+        and (spot > ema9 > ema20)
+        and ema_rising
+        and (macd_l > macd_s)
+        and strong_bull_body
+        and not_overextended
+    ):
         return "CALL"
-    if (spot < ema9 < ema20) and (spot < orb_low) and (30 < rsi < 70) and (rsi < rsi_prev) and (macd_l < macd_s):
+
+    if (
+        (spot < ema50)
+        and (spot < ema9 < ema20)
+        and ema_falling
+        and (macd_l < macd_s)
+        and strong_bear_body
+        and not_overextended
+    ):
         return "PUT"
+
     return ""
+
 
 def run_check():
     now_ist = datetime.datetime.now(IST)
@@ -54,16 +97,15 @@ def run_check():
         print("Weekend - market closed.")
         return
 
+    # Live Nifty session check: Monday to Friday, 09:40 to 14:25 IST (gives buffer for 14:20 candle close)
     t = now_ist.time()
-    morning_end = datetime.time(10, 15) if weekday == 3 else datetime.time(11, 45)
-    in_morning = datetime.time(9, 45) <= t <= morning_end
-    in_afternoon = datetime.time(13, 45) <= t <= datetime.time(14, 20)
-    if not (in_morning or in_afternoon):
-        print("Outside trading session window.")
+    if not (datetime.time(9, 40) <= t <= datetime.time(14, 25)):
+        print("Outside trading session window (09:40 - 14:25 IST).")
         return
 
-    df = yf.download("^NSEI", period="5d", interval="5m", progress=False)
-    if df.empty or len(df) < 35:
+    # Fetch 15 days of 5m data so EMA 50 is fully warmed up
+    df = yf.download("^NSEI", period="15d", interval="5m", progress=False)
+    if df.empty or len(df) < 60:
         print("Not enough data fetched.")
         return
 
@@ -74,32 +116,31 @@ def run_check():
 
     df["EMA_9"] = ta.ema(df["Close"], length=9)
     df["EMA_20"] = ta.ema(df["Close"], length=20)
-    df["RSI_14"] = ta.rsi(df["Close"], length=14)
-    df["RSI_PREV"] = df["RSI_14"].shift(1)
+    df["EMA_50"] = ta.ema(df["Close"], length=50)
+
+    df["EMA_9_PREV"] = df["EMA_9"].shift(1)
+    df["EMA_20_PREV"] = df["EMA_20"].shift(1)
+    df["EMA_50_PREV"] = df["EMA_50"].shift(1)
 
     macd = ta.macd(df["Close"], fast=12, slow=26, signal=9)
     df["MACD_LINE"] = macd["MACD_12_26_9"]
     df["MACD_SIGNAL"] = macd["MACDs_12_26_9"]
     df["ATR_14"] = ta.atr(df["High"], df["Low"], df["Close"], length=14)
 
-    adx_df = ta.adx(df["High"], df["Low"], df["Close"], length=14)
-    df["ADX_14"] = adx_df["ADX_14"]
+    # Drop only the currently forming incomplete candle (if < 295 seconds old)
+    if (now_ist - df.index[-1]).total_seconds() < 295:
+        df = df.iloc[:-1]
 
-    today_df = df.iloc[:-1]
-    today_df = today_df[today_df.index.date == now_ist.date()]
-    if len(today_df) < 4:
+    today_df = df[df.index.date == now_ist.date()]
+    if today_df.empty:
+        print("No closed candles for today yet.")
         return
-
-    orb_candles = today_df[(today_df.index.time >= datetime.time(9, 15)) & (today_df.index.time < datetime.time(9, 30))]
-    if orb_candles.empty:
-        return
-    orb_high = float(orb_candles["High"].max())
-    orb_low = float(orb_candles["Low"].min())
 
     last_signal_time = {"CALL": None, "PUT": None}
     armed = {"CALL": True, "PUT": True}
     banned_dir = {"CALL": False, "PUT": False}
     daily_sl_count = 0
+    daily_trade_count = 0
     open_trades = []
     triggered_today = None
 
@@ -109,6 +150,7 @@ def run_check():
         rt = ts.time()
         hi, lo = float(row["High"]), float(row["Low"])
 
+        # Track intraday open trades to enforce daily SL cap (max 2) & direction ban on SL
         still_open = []
         for tr in open_trades:
             if tr["dir"] == "CALL":
@@ -125,59 +167,68 @@ def run_check():
                     still_open.append(tr)
         open_trades = still_open
 
-        if lo <= float(row["EMA_20"]):
+        # Re-arm on pullback to EMA 9
+        if lo <= float(row["EMA_9"]):
             armed["CALL"] = True
-        if hi >= float(row["EMA_20"]):
+        if hi >= float(row["EMA_9"]):
             armed["PUT"] = True
 
-        m_win = datetime.time(9, 45) <= rt <= morning_end
-        a_win = datetime.time(13, 45) <= rt <= datetime.time(14, 20)
-        if not (m_win or a_win) or daily_sl_count >= 2:
+        # Entry window: 09:40 to 14:20 IST across all weekdays (including Thursday)
+        in_session = datetime.time(9, 40) <= rt <= datetime.time(14, 20)
+        if not in_session or daily_sl_count >= 2 or daily_trade_count >= 3:
             continue
 
-        sig = check_candle(row, orb_high, orb_low)
+        sig = check_candle(row)
         if sig != "" and armed[sig] and not banned_dir[sig]:
-            if last_signal_time[sig] is not None and (ts - last_signal_time[sig]).total_seconds() / 60.0 < 30:
+            if last_signal_time[sig] is not None and (ts - last_signal_time[sig]).total_seconds() / 60.0 < 15:
                 continue
 
             last_signal_time[sig] = ts
             armed[sig] = False
+            daily_trade_count += 1
+
             spot = float(row["Close"])
             atr = float(row["ATR_14"])
-            t_mult = 3.0 if m_win else 2.25
+            is_morning = rt < datetime.time(12, 0)
+            t_mult = 3.0 if is_morning else 2.25
+            r_reward = 2.0 if is_morning else 1.5
+
             sl = round(spot - (1.5 * atr), 2) if sig == "CALL" else round(spot + (1.5 * atr), 2)
             target = round(spot + (t_mult * atr), 2) if sig == "CALL" else round(spot - (t_mult * atr), 2)
 
             open_trades.append({"dir": sig, "sl": sl, "target": target})
 
             if idx == len(today_df) - 1:
-                triggered_today = (sig, row, sl, target, orb_high, orb_low)
+                triggered_today = (sig, row, sl, target, r_reward, ts)
 
     if triggered_today:
-        direction, c, sl, target, orb_h, orb_l = triggered_today
+        direction, c, sl, target, r_reward, candle_ts = triggered_today
         is_call = (direction == "CALL")
         emoji = "🟢" if is_call else "🔴"
 
         spot = float(c["Close"])
-        ema9, ema20 = float(c["EMA_9"]), float(c["EMA_20"])
-        rsi, adx = float(c["RSI_14"]), float(c["ADX_14"])
+        ema9, ema20, ema50 = float(c["EMA_9"]), float(c["EMA_20"]), float(c["EMA_50"])
         macd_l, macd_s = float(c["MACD_LINE"]), float(c["MACD_SIGNAL"])
         atr = float(c["ATR_14"])
         strike = get_recommended_strike(spot, direction, weekday)
 
         msg = (
-            f"{emoji} NIFTY {direction} BALANCED (SLs: {daily_sl_count}/2)\n"
+            f"{emoji} NIFTY {direction} SIGNAL ({candle_ts.strftime('%H:%M')} IST)\n"
+            f"Trade: #{daily_trade_count}/3 | SLs: {daily_sl_count}/2\n"
             f"Spot: {spot:.2f} | Buy: {strike}\n"
-            f"Spot SL: {sl} | Target: {target}\n\n"
-            f"- ORB (15m): {orb_l:.1f} - {orb_h:.1f} | ADX: {adx:.1f}\n"
-            f"- EMA: 9 ({ema9:.1f}) {'>' if is_call else '<'} 20 ({ema20:.1f})\n"
-            f"- RSI (14): {rsi:.1f} ({'Rising' if is_call else 'Falling'})\n"
+            f"Spot SL: {sl} (-1R) | Target: {target} (+{r_reward}R)\n\n"
+            f"- EMA 50 Trend: {ema50:.1f} ({'Rising' if is_call else 'Falling'})\n"
+            f"- EMA 9/20: {ema9:.1f} {'>' if is_call else '<'} {ema20:.1f}\n"
             f"- MACD: {macd_l:.2f} {'>' if is_call else '<'} Signal {macd_s:.2f}\n"
             f"- ATR (14): {atr:.1f} pts"
         )
         send_telegram_alert(msg)
     else:
-        print(f"No new signal. Daily SLs used: {daily_sl_count}/2")
+        print(
+            f"No new signal at {today_df.index[-1].strftime('%H:%M')} IST. "
+            f"Trades today: {daily_trade_count}/3 | SLs: {daily_sl_count}/2"
+        )
+
 
 if __name__ == "__main__":
     run_check()
