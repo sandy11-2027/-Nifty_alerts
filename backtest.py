@@ -31,21 +31,35 @@ def get_recommended_strike(spot_price, direction, weekday):
     return f"{strike} {opt_type} ({tag})"
 
 def check_candle(row):
+    open_p = float(row["Open"])
+    high_p = float(row["High"])
+    low_p = float(row["Low"])
     spot = float(row["Close"])
+
     ema9, ema20 = float(row["EMA_9"]), float(row["EMA_20"])
     ema9_prev, ema20_prev = float(row["EMA_9_PREV"]), float(row["EMA_20_PREV"])
     macd_l, macd_s = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"])
+    atr = float(row["ATR_14"])
 
-    if pd.isna(ema20_prev):
+    if pd.isna(ema20_prev) or pd.isna(atr):
         return ""
 
-    # Pure EMA (9 & 20 aligned + sloping) & MACD Line/Signal Crossover (No ORB, No ATR spread)
-    ema_rising = (ema9 > ema9_prev) and (ema20 > ema20_prev)
-    ema_falling = (ema9 < ema9_prev) and (ema20 < ema20_prev)
+    # 1. Balanced EMA slope velocity (0.05 ATR blocks flat drift while preserving fast entries)
+    min_slope = 0.05 * atr
+    ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev)
+    ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev)
 
-    if (spot > ema9 > ema20) and ema_rising and (macd_l > macd_s):
+    # 3. Balanced trigger candle body-to-wick ratio (solid body >= 40% of total candle range)
+    candle_range = high_p - low_p
+    if candle_range <= 0:
+        return ""
+
+    strong_bull_body = (spot - open_p) >= (0.40 * candle_range)
+    strong_bear_body = (open_p - spot) >= (0.40 * candle_range)
+
+    if (spot > ema9 > ema20) and ema_rising and (macd_l > macd_s) and strong_bull_body:
         return "CALL"
-    if (spot < ema9 < ema20) and ema_falling and (macd_l < macd_s):
+    if (spot < ema9 < ema20) and ema_falling and (macd_l < macd_s) and strong_bear_body:
         return "PUT"
     return ""
 
@@ -98,11 +112,10 @@ def run_60day_backtest():
         if float(row["High"]) >= float(row["EMA_20"]):
             armed["PUT"] = True
 
-        morning_end = datetime.time(10, 15) if weekday == 3 else datetime.time(11, 45)
-        in_morning = datetime.time(9, 45) <= t <= morning_end
-        in_afternoon = datetime.time(13, 45) <= t <= datetime.time(14, 20)
+        # Continuous window: 09:30 to 14:45 for all weekdays (including Thursday)
+        in_session = datetime.time(9, 30) <= t <= datetime.time(14, 45)
 
-        if not (in_morning or in_afternoon) or daily_sl_count >= 2:
+        if not in_session or daily_sl_count >= 2:
             continue
 
         sig = check_candle(row)
@@ -118,8 +131,10 @@ def run_60day_backtest():
             spot = float(row["Close"])
             atr = float(row["ATR_14"])
 
-            target_mult = 3.0 if in_morning else 2.25
-            r_reward = 2.0 if in_morning else 1.5
+            is_morning = t < datetime.time(12, 0)
+            target_mult = 3.0 if is_morning else 2.25
+            r_reward = 2.0 if is_morning else 1.5
+
             sl = round(spot - (1.5 * atr), 2) if is_call else round(spot + (1.5 * atr), 2)
             target = round(spot + (target_mult * atr), 2) if is_call else round(spot - (target_mult * atr), 2)
             strike = get_recommended_strike(spot, sig, weekday)
@@ -167,7 +182,7 @@ def run_60day_backtest():
         win_rate = round((wins / closed) * 100, 1) if closed > 0 else 0
         month_summary = " | ".join([f"{m}: {r:+.1f}R" for m, r in monthly_r.items()])
         header = (
-            f"60-Day Pure EMA+MACD (No ORB: {len(results)} Signals)\n"
+            f"60-Day Tuned EMA+MACD (09:30-14:45: {len(results)} Signals)\n"
             f"Wins: {wins} | Losses: {losses} | Win Rate: {win_rate}%\n"
             f"Net R-Multiple: {net_r:+.1f}R\n"
             f"By Month: {month_summary}\n\n"
@@ -175,7 +190,7 @@ def run_60day_backtest():
         )
         report = header + "\n".join(results[-20:])
     else:
-        report = "60-Day Pure EMA+MACD: 0 signals found."
+        report = "60-Day Tuned EMA+MACD: 0 signals found."
 
     send_telegram_alert(report)
 
