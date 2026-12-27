@@ -51,7 +51,7 @@ def check_candle(row):
     if pd.isna(ema50_prev) or pd.isna(atr):
         return ""
 
-    # 1. Zero-lag EMA 9/20 slope velocity + EMA 50 directional slope (blocks flat drift & dead-cat bounces)
+    # 1. Zero-lag EMA 9/20 slope velocity + EMA 50 directional slope
     min_slope = 0.04 * atr
     ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev) and (ema50 > ema50_prev)
     ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev) and (ema50 < ema50_prev)
@@ -139,14 +139,14 @@ def run_60day_backtest():
             daily_sl_count = 0
             daily_trade_count = 0
 
-        # Re-arm on pullback to EMA 9 (captures 2-3 intraday waves)
+        # Re-arm on pullback to EMA 9
         if float(row["Low"]) <= float(row["EMA_9"]):
             armed["CALL"] = True
         if float(row["High"]) >= float(row["EMA_9"]):
             armed["PUT"] = True
 
-        # Chart-verified session: 09:40 to 14:45 IST across all weekdays
-        in_session = datetime.time(9, 40) <= t <= datetime.time(14, 45)
+        # Updated session window: 09:40 to 14:20 IST across all weekdays (synced with live bot.py)
+        in_session = datetime.time(9, 40) <= t <= datetime.time(14, 20)
         if not in_session or daily_sl_count >= 2 or daily_trade_count >= 3:
             continue
 
@@ -214,7 +214,7 @@ def run_60day_backtest():
         win_rate = round((wins / closed) * 100, 1) if closed > 0 else 0
         month_summary = " | ".join([f"{m}: {r:+.1f}R" for m, r in monthly_r.items()])
         header = (
-            f"60-Day Refined EMA50 + EMA9/20 + MACD ({len(results)} Signals)\n"
+            f"60-Day Refined EMA50 + EMA9/20 + MACD (09:40-14:20: {len(results)} Signals)\n"
             f"Wins: {wins} | Losses: {losses} | Win Rate: {win_rate}%\n"
             f"Net R-Multiple: {net_r:+.1f}R\n"
             f"By Month: {month_summary}\n\n"
@@ -229,3 +229,4 @@ def run_60day_backtest():
 
 if __name__ == "__main__":
     run_60day_backtest()
+
