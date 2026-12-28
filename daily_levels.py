@@ -18,10 +18,6 @@ def send_telegram_alert(message):
     print("Telegram response:", res.status_code, res.text)
 
 def calculate_value_area(day_5m_df, bins=25):
-    """
-    Approximates Point of Control (POC), Value Area High (VAH), and Value Area Low (VAL)
-    containing ~70% of prior session's trading activity from 5m candles.
-    """
     low_min = float(day_5m_df["Low"].min())
     high_max = float(day_5m_df["High"].max())
     if high_max <= low_min:
@@ -33,7 +29,6 @@ def calculate_value_area(day_5m_df, bins=25):
     bin_centers = [round((price_bins[i] + price_bins[i + 1]) / 2, 2) for i in range(bins)]
     counts = [0.0] * bins
 
-    # Weight by volume if available (>0), otherwise by candle range activity
     has_vol = "Volume" in day_5m_df.columns and day_5m_df["Volume"].sum() > 0
 
     for _, row in day_5m_df.iterrows():
@@ -52,7 +47,6 @@ def calculate_value_area(day_5m_df, bins=25):
     poc_idx = counts.index(max(counts))
     poc = bin_centers[poc_idx]
 
-    # Expand outward from POC until 70% of session activity is captured
     captured = counts[poc_idx]
     low_idx, high_idx = poc_idx, poc_idx
     while captured < 0.70 * total_activity and (low_idx > 0 or high_idx < bins - 1):
@@ -71,38 +65,39 @@ def calculate_value_area(day_5m_df, bins=25):
 
 def run_daily_briefing():
     now_ist = datetime.datetime.now(IST)
-    if now_ist.weekday() >= 5:
+    if now_ist.weekday() >= 5 and now_ist.time() < datetime.time(15, 30):
         print("Weekend — skipping daily briefing.")
         return
 
-    # 1. Fetch Daily Candles for Swing S/R, Pivots & Daily ATR
-    daily_df = yf.download("^NSEI", period="3mo", interval="1d", progress=False)
+    # Fetch Daily, Weekly, and 5-Min Intraday data
+    daily_df = yf.download("^NSEI", period="6mo", interval="1d", progress=False)
+    weekly_df = yf.download("^NSEI", period="6mo", interval="1wk", progress=False)
     intraday_df = yf.download("^NSEI", period="5d", interval="5m", progress=False)
 
-    if daily_df.empty or intraday_df.empty:
+    if daily_df.empty or weekly_df.empty or intraday_df.empty:
         print("Failed to fetch Nifty data.")
         return
 
-    if isinstance(daily_df.columns, pd.MultiIndex):
-        daily_df.columns = daily_df.columns.get_level_values(0)
-    if isinstance(intraday_df.columns, pd.MultiIndex):
-        intraday_df.columns = intraday_df.columns.get_level_values(0)
+    for df in (daily_df, weekly_df, intraday_df):
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
 
     daily_df["EMA_20"] = ta.ema(daily_df["Close"], length=20)
     daily_df["EMA_50"] = ta.ema(daily_df["Close"], length=50)
     daily_df["ATR_14"] = ta.atr(daily_df["High"], daily_df["Low"], daily_df["Close"], length=14)
 
-    # Use the last completed trading day (exclude today's partial candle if run after 09:15 IST)
     intraday_df.index = intraday_df.index.tz_convert(IST)
-    completed_days = sorted(list(set(d for d in intraday_df.index.date if d < now_ist.date())))
+
+    # If run after 15:35 IST (market closed), include today's completed session to prep for tomorrow
+    cutoff_date = now_ist.date() if now_ist.time() >= datetime.time(15, 35) else (now_ist.date() - datetime.timedelta(days=1))
+    completed_days = sorted(list(set(d for d in intraday_df.index.date if d <= cutoff_date)))
     if not completed_days:
-        print("No prior completed intraday session found.")
+        print("No completed intraday session found.")
         return
 
     last_session_date = completed_days[-1]
     prev_5m = intraday_df[intraday_df.index.date == last_session_date]
 
-    # Align daily candle with the last completed session
     daily_completed = daily_df[daily_df.index.date <= last_session_date]
     prev_day = daily_completed.iloc[-1]
 
@@ -113,11 +108,22 @@ def run_daily_briefing():
     d_ema20 = round(float(prev_day["EMA_20"]), 2)
     d_ema50 = round(float(prev_day["EMA_50"]), 2)
 
-    # 5-Day Swing High / Low
+    # Multi-Day Swing Highs & Lows (5-Day & 20-Day)
     swing_5d_high = round(float(daily_completed["High"].tail(5).max()), 2)
     swing_5d_low = round(float(daily_completed["Low"].tail(5).min()), 2)
+    swing_20d_high = round(float(daily_completed["High"].tail(20).max()), 2)
+    swing_20d_low = round(float(daily_completed["Low"].tail(20).min()), 2)
 
-    # Classic Pivot Points
+    # Previous Completed Calendar Week High & Low (PWH / PWL)
+    current_week_monday = last_session_date - datetime.timedelta(days=last_session_date.weekday())
+    prev_weeks = weekly_df[weekly_df.index.date < current_week_monday]
+    if not prev_weeks.empty:
+        pwh = round(float(prev_weeks.iloc[-1]["High"]), 2)
+        pwl = round(float(prev_weeks.iloc[-1]["Low"]), 2)
+    else:
+        pwh, pwl = swing_5d_high, swing_5d_low
+
+    # Classic Daily Pivot Points
     pp = round((pdh + pdl + pdc) / 3, 2)
     r1 = round((2 * pp) - pdl, 2)
     s1 = round((2 * pp) - pdh, 2)
@@ -135,26 +141,34 @@ def run_daily_briefing():
     else:
         bias = "NEUTRAL / TRANSITION (Mixed Daily EMAs)"
 
+    # Determine which upcoming trading day this gameplan is for
+    target_day = last_session_date + datetime.timedelta(days=1)
+    while target_day.weekday() >= 5:
+        target_day += datetime.timedelta(days=1)
+
     msg = (
-        f"📊 NIFTY 50 PRE-MARKET GAMEPLAN ({now_ist.strftime('%a, %d %b %Y')})\n"
+        f"📊 NIFTY 50 GAMEPLAN FOR {target_day.strftime('%a, %d %b %Y').upper()}\n"
+        f"(Based on {last_session_date.strftime('%d %b')} Close: {pdc} | Daily ATR: {daily_atr} pts)\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🧭 Daily Bias: {bias}\n"
-        f"📍 Prev Close: {pdc} | Daily ATR: {daily_atr} pts\n\n"
-        f"🔴 KEY RESISTANCE ZONES\n"
+        f"🧭 Daily Bias: {bias}\n\n"
+        f"📅 WEEKLY & MAJOR LEVELS\n"
+        f"• Prev Week High (PWH): {pwh} | 20D High: {swing_20d_high}\n"
+        f"• Prev Week Low (PWL): {pwl} | 20D Low: {swing_20d_low}\n\n"
+        f"🔴 DAILY RESISTANCE ZONES\n"
         f"• R2 / 5D High: {r2} | {swing_5d_high}\n"
-        f"• R1: {r1}\n"
-        f"• Prev Day High (PDH): {pdh}\n\n"
+        f"• Prev Day High (PDH): {pdh}\n"
+        f"• R1: {r1}\n\n"
         f"🟡 VALUE TRADE AREA (70% Vol Profile)\n"
         f"• Value Area High (VAH): {vah}\n"
         f"• Point of Control (POC): {poc}\n"
         f"• Value Area Low (VAL): {val}\n"
         f"• Central Pivot (PP): {pp}\n\n"
-        f"🟢 KEY SUPPORT ZONES\n"
+        f"🟢 DAILY SUPPORT ZONES\n"
         f"• Prev Day Low (PDL): {pdl}\n"
         f"• S1: {s1}\n"
         f"• S2 / 5D Low: {s2} | {swing_5d_low}\n\n"
-        f"💡 How to Use Today:\n"
-        f"• Above {vah} -> Favor CALL breakouts toward {pdh} / {r1}\n"
+        f"💡 How to Use Tomorrow:\n"
+        f"• Above {vah} -> Favor CALL breakouts toward {r1} / {pdh}\n"
         f"• Below {val} -> Favor PUT breakdowns toward {pdl} / {s1}\n"
         f"• Inside {val}–{vah} -> Choppy value zone; be selective near {poc}"
     )
