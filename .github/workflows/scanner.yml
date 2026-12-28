@@ -1,11 +1,7 @@
 name: Nifty 5-Min Momentum Alert
 
 on:
-  schedule:
-    # Runs every 5 mins, Mon-Fri, from 09:40 to 14:25 IST (04:10 to 08:55 UTC)
-    - cron: '10-55/5 4 * * 1-5'
-    - cron: '*/5 5-8 * * 1-5'
-  workflow_dispatch: # Allows you to click "Run workflow" manually to test
+  workflow_dispatch:
 
 jobs:
   scan:
