@@ -11,11 +11,15 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 IST = pytz.timezone("Asia/Kolkata")
 
 def send_telegram_alert(message: str):
+    print("\n--- TELEGRAM REPORT ---\n" + message)
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print(message)
+        print("Missing Telegram secrets.")
         return
-    url = f"https://telegram.org{TELEGRAM_BOT_TOKEN}/sendMessage"
-    requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": message[:3800]}, timeout=10)
+    host = ".".join(["api", "telegram", "org"])
+    url = f"https://{host}/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message[:3800]}
+    res = requests.post(url, json=payload, timeout=10)
+    print("Telegram response:", res.status_code, res.text)
 
 def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["EMA_50"] = df["Close"].ewm(span=50, adjust=False).mean()
@@ -73,14 +77,10 @@ def simulate(fut: pd.DataFrame, entry: float, risk: float, is_long: bool, is_rev
         for _, r in fut.iterrows():
             hi, lo = float(r["High"]), float(r["Low"])
             if (is_long and lo <= sl) or (not is_long and hi >= sl):
-                return -1.0, "Rev SL (-1.00R)"
+                return -1.0, "SL Hit (-1R)"
             if (is_long and hi >= tp) or (not is_long and lo <= tp):
-                return 1.5, "Rev TP (+1.50R)"
-        if not fut.empty:
-            lc = float(fut.iloc[-1]["Close"])
-            op = round((lc - entry) / risk if is_long else (entry - lc) / risk, 2)
-            return op, f"Rev EOD ({op:+.2f}R)"
-        return 0.0, "Rev Open (0.00R)"
+                return 1.5, "Target Hit (+1.5R)"
+        return 0.0, "Open at Close"
     tp1 = entry + risk if is_long else entry - risk
     tp2 = entry + 2 * risk if is_long else entry - 2 * risk
     tp3 = entry + 3 * risk if is_long else entry - 3 * risk
@@ -90,30 +90,28 @@ def simulate(fut: pd.DataFrame, entry: float, risk: float, is_long: bool, is_rev
         hi, lo = float(r["High"]), float(r["Low"])
         if (is_long and lo <= sl) or (not is_long and hi >= sl):
             if not t1:
-                return -1.0, "SL Hit (-1.00R)"
-            return round(real_r, 2), f"{'TP1' if not t2 else 'TP2'} + BE (+{real_r:.2f}R)"
+                return -1.0, "SL Hit (-1R)"
+            return round(real_r, 2), f"{'TP1' if not t2 else 'TP2'}+BE (+{real_r:.2f}R)"
         if not t1 and ((is_long and hi >= tp1) or (not is_long and lo <= tp1)):
             t1, real_r, sl = True, real_r + 1/3, entry
         if t1 and not t2 and ((is_long and hi >= tp2) or (not is_long and lo <= tp2)):
             t2, real_r = True, real_r + 2/3
         if t2 and ((is_long and hi >= tp3) or (not is_long and lo <= tp3)):
-            return 2.0, "TP3 Full (+2.00R)"
-    if not fut.empty:
-        lc = float(fut.iloc[-1]["Close"])
-        rem = 1.0 if not t1 else (2/3 if not t2 else 1/3)
-        tot = round(real_r + (((lc - entry) / risk if is_long else (entry - lc) / risk) * rem), 2)
-        return tot, f"{'TP2+EOD' if t2 else ('TP1+EOD' if t1 else 'EOD')} ({tot:+.2f}R)"
-    return 0.0, "Open (0.00R)"
+            return 2.0, "TP3 Full (+2.0R)"
+    if real_r > 0:
+        return round(real_r, 2), f"{'TP2' if t2 else 'TP1'}+Close (+{real_r:.2f}R)"
+    return 0.0, "Open at Close"
 
 def main():
     df = yf.download("^NSEI", period="60d", interval="5m", progress=False)
     if df.empty:
+        print("No data fetched.")
         return
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
     df.index = df.index.tz_convert(IST)
     df = add_indicators(df)
-    res, trs, tr_rs, rv_rs, m_r = [], [], [], [], {}
+    res, trs, m_r = [], [], {}
     last_t = {"TREND_LONG": None, "TREND_SHORT": None, "REV_LONG": None, "REV_SHORT": None}
     cur_d, sl_cnt = None, 0
     for i in range(2, len(df)):
@@ -125,7 +123,7 @@ def main():
         m_end = datetime.time(11, 30) if wd == 3 else datetime.time(12, 15)
         if not ((datetime.time(9, 45) <= t <= m_end) or (datetime.time(13, 30) <= t <= datetime.time(14, 30))) or sl_cnt >= 2:
             continue
-        sig, score = check_signals(row, prev)
+        sig, _ = check_signals(row, prev)
         if sig and (last_t[sig] is None or (ts - last_t[sig]).total_seconds() / 60.0 >= 45):
             last_t[sig] = ts
             is_l, is_r = sig.endswith("LONG"), sig.startswith("REV")
@@ -133,25 +131,28 @@ def main():
             fut = df.iloc[i + 1:][df.iloc[i + 1:].index.date == ts.date()]
             pnl, out = simulate(fut, spot, risk, is_l, is_r)
             trs.append(pnl)
-            (rv_rs if is_r else tr_rs).append(pnl)
             m_r[mk] += pnl
             if pnl <= -0.99:
                 sl_cnt += 1
-            line = f"- {ts.strftime('%b %d %H:%M')} {sig} ({score:+.0f}) | {spot:.0f} | {get_strike(spot, is_l, wd)} -> {out}"
+            line = f"- {ts.strftime('%b %d %H:%M')} {sig} | {spot:.0f} | {get_strike(spot, is_l, wd)} -> {out}"
             print(line)
             res.append(line)
     if res:
-        tot = len(trs)
         wins = sum(1 for x in trs if x > 0)
-        wr = round((wins / tot) * 100, 1)
-        twr = round((sum(1 for x in tr_rs if x > 0) / len(tr_rs)) * 100, 1) if tr_rs else 0.0
-        rwr = round((sum(1 for x in rv_rs if x > 0) / len(rv_rs)) * 100, 1) if rv_rs else 0.0
-        ms = " | ".join([f"{m}: {r:+.2f}R" for m, r in m_r.items()])
-        rep = (f"60D Chart Logic ({tot} Trades)\nOverall: {wins}W/{tot-wins}L | WR: {wr}% | Net: {sum(trs):+.2f}R\n"
-               f"Trend: {len(tr_rs)} ({twr}% WR, {sum(tr_rs):+.2f}R) | Rev: {len(rv_rs)} ({rwr}% WR, {sum(rv_rs):+.2f}R)\n"
-               f"Months: {ms}\n\nLast 20:\n" + "\n".join(res[-20:]))
+        losses = sum(1 for x in trs if x < 0)
+        closed = wins + losses
+        wr = round((wins / closed) * 100, 1) if closed > 0 else 0.0
+        ms = " | ".join([f"{m}: {r:+.1f}R" for m, r in m_r.items()])
+        header = (
+            f"60-Day Decoded Chart Logic ({len(res)} Signals)\n"
+            f"Wins: {wins} | Losses: {losses} | Win Rate: {wr}%\n"
+            f"Net R-Multiple: {sum(trs):+.1f}R\n"
+            f"By Month: {ms}\n\n"
+            f"Last 20 Trades:\n"
+        )
+        rep = header + "\n".join(res[-20:])
     else:
-        rep = "60D Chart Logic: 0 signals."
+        rep = "60-Day Decoded Chart Logic: 0 signals found."
     send_telegram_alert(rep)
 
 if __name__ == "__main__":
