@@ -52,55 +52,62 @@ def get_strike(spot: float, is_long: bool, weekday: int) -> str:
     strike = atm - step if is_long else atm + step
     return f"{strike} {'CE' if is_long else 'PE'} ({tag})"
 
-def check_signals(row, prev_row) -> tuple:
+def check_signals(row, prev_row, armed: dict, in_active_trade: bool) -> tuple:
     c, o, h, l = float(row["Close"]), float(row["Open"]), float(row["High"]), float(row["Low"])
     ema, ema_p, atr, rsi, st = float(row["EMA_50"]), float(row["EMA_50_PREV"]), float(row["ATR_14"]), float(row["RSI_14"]), int(row["ST_DIR"])
     if pd.isna(ema_p) or pd.isna(rsi) or atr == 0:
         return "", 0.0
     score = round(((rsi - 50) * 4) + (((ema - ema_p) / atr) * 150) + (((c - ema) / atr) * 80) + (((c - o) / atr) * 100), 1)
-    pb_short = (h >= ema - 0.35 * atr) or (float(prev_row["High"]) >= ema - 0.35 * atr)
-    if st == -1 and ema <= ema_p and pb_short and c < ema and c < o and score <= -200:
-        return "TREND_SHORT", score
-    pb_long = (l <= ema + 0.35 * atr) or (float(prev_row["Low"]) <= ema + 0.35 * atr)
-    if st == 1 and ema >= ema_p and pb_long and c > ema and c > o and score >= 200:
-        return "TREND_LONG", score
-    if (c - ema) <= -2.5 * atr and rsi <= 28.0 and c > o:
+    if not in_active_trade:
+        pb_short = (h >= ema - 0.35 * atr) or (float(prev_row["High"]) >= ema - 0.35 * atr)
+        if armed["SHORT"] and st == -1 and ema <= ema_p and pb_short and c < ema and c < o and score <= -180:
+            return "TREND_SHORT", score
+        pb_long = (l <= ema + 0.35 * atr) or (float(prev_row["Low"]) <= ema + 0.35 * atr)
+        if armed["LONG"] and st == 1 and ema >= ema_p and pb_long and c > ema and c > o and score >= 180:
+            return "TREND_LONG", score
+    if (c - ema) <= -2.2 * atr and rsi <= 32.0 and c > o and float(prev_row["Close"]) < float(prev_row["Open"]):
         return "REV_LONG", score
-    if (c - ema) >= 2.5 * atr and rsi >= 72.0 and c < o:
+    if (c - ema) >= 2.2 * atr and rsi >= 68.0 and c < o and float(prev_row["Close"]) > float(prev_row["Open"]):
         return "REV_SHORT", score
     return "", score
 
 def simulate(fut: pd.DataFrame, entry: float, risk: float, is_long: bool, is_rev: bool):
-    sl = entry - risk if is_long else entry + risk
+    sl = round(entry - risk if is_long else entry + risk, 0)
     if is_rev:
-        tp = entry + 1.5 * risk if is_long else entry - 1.5 * risk
-        for _, r in fut.iterrows():
+        tp = round(entry + 1.5 * risk if is_long else entry - 1.5 * risk, 0)
+        lvl_str = f"SL:{sl:.0f} TP:{tp:.0f}"
+        for idx, r in fut.iterrows():
             hi, lo = float(r["High"]), float(r["Low"])
             if (is_long and lo <= sl) or (not is_long and hi >= sl):
-                return -1.0, "SL Hit (-1R)"
+                return -1.0, "SL Hit (-1R)", idx, lvl_str
             if (is_long and hi >= tp) or (not is_long and lo <= tp):
-                return 1.5, "Target Hit (+1.5R)"
-        return 0.0, "Open at Close"
-    tp1 = entry + risk if is_long else entry - risk
-    tp2 = entry + 2 * risk if is_long else entry - 2 * risk
-    tp3 = entry + 3 * risk if is_long else entry - 3 * risk
+                return 1.5, "Target Hit (+1.5R)", idx, lvl_str
+        return 0.0, "Open at Close", (fut.index[-1] if not fut.empty else None), lvl_str
+
+    tp1 = round(entry + risk if is_long else entry - risk, 0)
+    tp2 = round(entry + 2 * risk if is_long else entry - 2 * risk, 0)
+    tp3 = round(entry + 3 * risk if is_long else entry - 3 * risk, 0)
+    lvl_str = f"SL:{sl:.0f} TP1:{tp1:.0f} TP2:{tp2:.0f} TP3:{tp3:.0f}"
+
     t1 = t2 = False
     real_r = 0.0
-    for _, r in fut.iterrows():
+    curr_sl = sl
+    for idx, r in fut.iterrows():
         hi, lo = float(r["High"]), float(r["Low"])
-        if (is_long and lo <= sl) or (not is_long and hi >= sl):
+        if (is_long and lo <= curr_sl) or (not is_long and hi >= curr_sl):
             if not t1:
-                return -1.0, "SL Hit (-1R)"
-            return round(real_r, 2), f"{'TP1' if not t2 else 'TP2'}+BE (+{real_r:.2f}R)"
+                return -1.0, "SL Hit (-1R)", idx, lvl_str
+            return round(real_r, 2), f"{'TP1' if not t2 else 'TP2'}+BE (+{real_r:.2f}R)", idx, lvl_str
         if not t1 and ((is_long and hi >= tp1) or (not is_long and lo <= tp1)):
-            t1, real_r, sl = True, real_r + 1/3, entry
+            t1, real_r, curr_sl = True, real_r + 1/3, entry
         if t1 and not t2 and ((is_long and hi >= tp2) or (not is_long and lo <= tp2)):
             t2, real_r = True, real_r + 2/3
         if t2 and ((is_long and hi >= tp3) or (not is_long and lo <= tp3)):
-            return 2.0, "TP3 Full (+2.0R)"
+            return 2.0, "TP3 Full (+2.0R)", idx, lvl_str
+    end_ts = fut.index[-1] if not fut.empty else None
     if real_r > 0:
-        return round(real_r, 2), f"{'TP2' if t2 else 'TP1'}+Close (+{real_r:.2f}R)"
-    return 0.0, "Open at Close"
+        return round(real_r, 2), f"{'TP2' if t2 else 'TP1'}+Close (+{real_r:.2f}R)", end_ts, lvl_str
+    return 0.0, "Open at Close", end_ts, lvl_str
 
 def main():
     df = yf.download("^NSEI", period="60d", interval="5m", progress=False)
@@ -112,29 +119,44 @@ def main():
     df.index = df.index.tz_convert(IST)
     df = add_indicators(df)
     res, trs, m_r = [], [], {}
-    last_t = {"TREND_LONG": None, "TREND_SHORT": None, "REV_LONG": None, "REV_SHORT": None}
+    armed = {"LONG": True, "SHORT": True}
     cur_d, sl_cnt = None, 0
+    active_until = None
+    last_rev_time = None
     for i in range(2, len(df)):
         row, prev, ts = df.iloc[i], df.iloc[i - 1], df.index[i]
         t, wd, mk = ts.time(), ts.weekday(), ts.strftime("%b %Y")
         m_r.setdefault(mk, 0.0)
         if ts.date() != cur_d:
-            cur_d, sl_cnt = ts.date(), 0
+            cur_d, sl_cnt, active_until, last_rev_time = ts.date(), 0, None, None
+            armed = {"LONG": True, "SHORT": True}
+        if float(row["Low"]) <= float(row["EMA_50"]):
+            armed["LONG"] = True
+        if float(row["High"]) >= float(row["EMA_50"]):
+            armed["SHORT"] = True
+        in_active = (active_until is not None and ts <= active_until)
         m_end = datetime.time(11, 30) if wd == 3 else datetime.time(12, 15)
         if not ((datetime.time(9, 45) <= t <= m_end) or (datetime.time(13, 30) <= t <= datetime.time(14, 30))) or sl_cnt >= 2:
             continue
-        sig, _ = check_signals(row, prev)
-        if sig and (last_t[sig] is None or (ts - last_t[sig]).total_seconds() / 60.0 >= 45):
-            last_t[sig] = ts
+        sig, score = check_signals(row, prev, armed, in_active)
+        if sig:
             is_l, is_r = sig.endswith("LONG"), sig.startswith("REV")
+            if is_r and last_rev_time is not None and (ts - last_rev_time).total_seconds() / 60.0 < 60:
+                continue
+            if is_r:
+                last_rev_time = ts
+            else:
+                armed["LONG" if is_l else "SHORT"] = False
             spot, risk = float(row["Close"]), round((1.0 if is_r else 1.5) * float(row["ATR_14"]), 2)
             fut = df.iloc[i + 1:][df.iloc[i + 1:].index.date == ts.date()]
-            pnl, out = simulate(fut, spot, risk, is_l, is_r)
+            pnl, out, exit_ts, lvl_str = simulate(fut, spot, risk, is_l, is_r)
+            if not is_r and exit_ts is not None:
+                active_until = exit_ts
             trs.append(pnl)
             m_r[mk] += pnl
             if pnl <= -0.99:
                 sl_cnt += 1
-            line = f"- {ts.strftime('%b %d %H:%M')} {sig} | {spot:.0f} | {get_strike(spot, is_l, wd)} -> {out}"
+            line = f"- {ts.strftime('%b %d %H:%M')} {sig} | {spot:.0f} ({lvl_str}) | {get_strike(spot, is_l, wd)} -> {out}"
             print(line)
             res.append(line)
     if res:
@@ -157,3 +179,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
