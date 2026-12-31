@@ -56,6 +56,7 @@ def check_candle(row):
     ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev)
     ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev)
 
+    # Keep 1.8 ATR overextension cap to avoid chasing late moves
     not_overextended = abs(spot - ema20) <= (1.8 * atr)
 
     candle_range = high_p - low_p
@@ -64,8 +65,9 @@ def check_candle(row):
     strong_bull_body = (spot - open_p) >= (0.40 * candle_range)
     strong_bear_body = (open_p - spot) >= (0.40 * candle_range)
 
+    # Allow breakout candles closing within 0.15 ATR of EMA 50 (catches 12:50 PM style pierces)
     if (
-        (spot > ema50)
+        (spot >= ema50 - (0.15 * atr))
         and (spot > ema9 > ema20)
         and ema_rising
         and (macd_l > macd_s)
@@ -75,7 +77,7 @@ def check_candle(row):
         return "CALL"
 
     if (
-        (spot < ema50)
+        (spot <= ema50 + (0.15 * atr))
         and (spot < ema9 < ema20)
         and ema_falling
         and (macd_l < macd_s)
