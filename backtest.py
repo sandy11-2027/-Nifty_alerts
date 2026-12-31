@@ -40,11 +40,16 @@ def check_candle(row):
     low_p = float(row["Low"])
     spot = float(row["Close"])
 
-    ema9, ema36, ema72 = float(row["EMA_9"]), float(row["EMA_36"]), float(row["EMA_72"])
+    ema12, ema36, ema72 = float(row["EMA_12"]), float(row["EMA_36"]), float(row["EMA_72"])
     macd_l, macd_s = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"])
     atr = float(row["ATR_14"])
+    adx = float(row["ADX_14"])
 
-    if pd.isna(ema72) or pd.isna(atr):
+    if pd.isna(ema72) or pd.isna(atr) or pd.isna(adx):
+        return ""
+
+    # Trend strength filter: ADX >= 15
+    if adx < 15:
         return ""
 
     not_overextended = abs(spot - ema36) <= (1.8 * atr)
@@ -53,20 +58,15 @@ def check_candle(row):
     if candle_range <= 0:
         return ""
 
-    # Option A: >= 25% body OR closing in the top/bottom 30% of the bar in trend direction
-    strong_bull_body = (spot > open_p) and (
-        ((spot - open_p) >= (0.25 * candle_range))
-        or ((spot - low_p) >= (0.70 * candle_range))
-    )
-    strong_bear_body = (spot < open_p) and (
-        ((open_p - spot) >= (0.25 * candle_range))
-        or ((high_p - spot) >= (0.70 * candle_range))
-    )
+    # Strong candle body >= 40% of total range
+    strong_bull_body = (spot - open_p) >= (0.40 * candle_range)
+    strong_bear_body = (open_p - spot) >= (0.40 * candle_range)
 
-    # Allow breakout candles closing within 0.15 ATR of EMA 72 (EMA 9/36/72 alignment)
+    # Allow breakout candles closing within 0.15 ATR of EMA 72 without waiting for EMA 12/36 cross
     if (
         (spot >= ema72 - (0.15 * atr))
-        and (spot > ema9 > ema36)
+        and (spot > ema12)
+        and (spot > ema36)
         and (macd_l > macd_s)
         and strong_bull_body
         and not_overextended
@@ -75,7 +75,8 @@ def check_candle(row):
 
     if (
         (spot <= ema72 + (0.15 * atr))
-        and (spot < ema9 < ema36)
+        and (spot < ema12)
+        and (spot < ema36)
         and (macd_l < macd_s)
         and strong_bear_body
         and not_overextended
@@ -98,7 +99,7 @@ def run_60day_backtest():
     # Filter strictly to regular NSE session hours (09:15 to 15:30 IST)
     df = df[(df.index.time >= datetime.time(9, 15)) & (df.index.time <= datetime.time(15, 30))]
 
-    df["EMA_9"] = ta.ema(df["Close"], length=9)
+    df["EMA_12"] = ta.ema(df["Close"], length=12)
     df["EMA_36"] = ta.ema(df["Close"], length=36)
     df["EMA_72"] = ta.ema(df["Close"], length=72)
 
@@ -106,6 +107,9 @@ def run_60day_backtest():
     df["MACD_LINE"] = macd["MACD_12_26_9"]
     df["MACD_SIGNAL"] = macd["MACDs_12_26_9"]
     df["ATR_14"] = ta.atr(df["High"], df["Low"], df["Close"], length=14)
+
+    adx_df = ta.adx(df["High"], df["Low"], df["Close"], length=14)
+    df["ADX_14"] = adx_df["ADX_14"]
 
     results = []
     trade_rs = []
@@ -132,17 +136,17 @@ def run_60day_backtest():
             sl_timestamps = {"CALL": [], "PUT": []}
             daily_trade_count = 0
 
-        # Re-arm on pullback to EMA 9 (only after any open trade in that direction has closed)
+        # Re-arm on pullback to EMA 12 (only after any open trade in that direction has closed)
         if active_until["CALL"] is None or ts >= active_until["CALL"]:
-            if float(row["Low"]) <= float(row["EMA_9"]):
+            if float(row["Low"]) <= float(row["EMA_12"]):
                 armed["CALL"] = True
 
         if active_until["PUT"] is None or ts >= active_until["PUT"]:
-            if float(row["High"]) >= float(row["EMA_9"]):
+            if float(row["High"]) >= float(row["EMA_12"]):
                 armed["PUT"] = True
 
-        # Entry window: 09:45 to 14:20 IST, up to 5 trades/day
-        in_session = datetime.time(9, 45) <= t <= datetime.time(14, 20)
+        # Entry window: 09:50 to 13:15 IST, up to 5 trades/day
+        in_session = datetime.time(9, 50) <= t <= datetime.time(13, 15)
         if not in_session or daily_trade_count >= 5:
             continue
 
@@ -153,12 +157,17 @@ def run_60day_backtest():
             if active_until[sig] is not None and ts < active_until[sig]:
                 continue
 
-            # 2. Check realized Stop Losses up to the current timestamp (max 2 per direction)
-            realized_sls = sum(1 for sl_ts in sl_timestamps[sig] if sl_ts <= ts)
-            if not armed[sig] or realized_sls >= 2:
+            # 2. Check realized Stop Losses up to current timestamp (max 2 per direction)
+            prior_sls = [sl_ts for sl_ts in sl_timestamps[sig] if sl_ts <= ts]
+            if not armed[sig] or len(prior_sls) >= 2:
                 continue
 
-            # 3. Enforce 15-minute cooldown between entries in the same direction
+            # 3. Enforce 30-minute cooldown after a realized Stop Loss in the same direction
+            if prior_sls:
+                if (ts - max(prior_sls)).total_seconds() / 60.0 < 30:
+                    continue
+
+            # 4. Enforce 15-minute general cooldown between entries in the same direction
             if last_signal_time[sig] is not None:
                 if (ts - last_signal_time[sig]).total_seconds() / 60.0 < 15:
                     continue
@@ -245,7 +254,7 @@ def run_60day_backtest():
         net_r = round(sum(trade_rs), 1)
         month_summary = " | ".join([f"{m}: {r:+.1f}R" for m, r in monthly_r.items()])
         header = (
-            f"60-Day EMA 9/36/72 + MACD (Option A Body, 2-SL Cap) ({total} Signals)\n"
+            f"60-Day EMA 12/36/72 + MACD + ADX>=15 (09:50-13:15) ({total} Signals)\n"
             f"Wins: {wins} | Losses: {losses} | Win Rate: {win_rate}%\n"
             f"Net R-Multiple: {net_r:+.1f}R\n"
             f"By Month: {month_summary}\n\n"
@@ -253,7 +262,7 @@ def run_60day_backtest():
         )
         report = header + "\n".join(results[-20:])
     else:
-        report = "60-Day EMA 9/36/72 + MACD: 0 signals found."
+        report = "60-Day EMA 12/36/72 + MACD + ADX>=15: 0 signals found."
 
     send_telegram_alert(report)
 
