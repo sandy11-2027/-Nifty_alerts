@@ -11,6 +11,10 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 IST = pytz.timezone("Asia/Kolkata")
 
 def send_telegram_alert(message):
+    print("\n--- TELEGRAM BRIEFING ---\n" + message)
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("Missing Telegram secrets.")
+        return
     host = ".".join(["api", "telegram", "org"])
     url = f"https://{host}/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message[:3800]}
@@ -69,7 +73,6 @@ def run_daily_briefing():
         print("Weekend — skipping daily briefing.")
         return
 
-    # Fetch Daily, Weekly, and 5-Min Intraday data
     daily_df = yf.download("^NSEI", period="6mo", interval="1d", progress=False)
     weekly_df = yf.download("^NSEI", period="6mo", interval="1wk", progress=False)
     intraday_df = yf.download("^NSEI", period="5d", interval="5m", progress=False)
@@ -88,7 +91,12 @@ def run_daily_briefing():
 
     intraday_df.index = intraday_df.index.tz_convert(IST)
 
-    # If run after 15:35 IST (market closed), include today's completed session to prep for tomorrow
+    # Filter strictly to regular NSE market hours (09:15 to 15:30 IST) to strip bad pre-market ticks
+    intraday_df = intraday_df[
+        (intraday_df.index.time >= datetime.time(9, 15))
+        & (intraday_df.index.time <= datetime.time(15, 30))
+    ]
+
     cutoff_date = now_ist.date() if now_ist.time() >= datetime.time(15, 35) else (now_ist.date() - datetime.timedelta(days=1))
     completed_days = sorted(list(set(d for d in intraday_df.index.date if d <= cutoff_date)))
     if not completed_days:
@@ -130,18 +138,51 @@ def run_daily_briefing():
     r2 = round(pp + (pdh - pdl), 2)
     s2 = round(pp - (pdh - pdl), 2)
 
-    # Value Area (POC, VAH, VAL)
+    # Value Area (POC, VAH, VAL) clamped safely within [PDL, PDH]
     poc, vah, val = calculate_value_area(prev_5m)
+    vah = min(vah, pdh)
+    val = max(val, pdl)
+    poc = min(max(poc, val), vah)
 
     # Determine Overall Daily Bias
     if pdc > d_ema20 > d_ema50:
         bias = "BULLISH (Above Daily 20 & 50 EMA)"
+        call_mults = (0.45, 0.80)
+        put_mults = (0.30, 0.55)
     elif pdc < d_ema20 < d_ema50:
         bias = "BEARISH (Below Daily 20 & 50 EMA)"
+        call_mults = (0.30, 0.55)
+        put_mults = (0.45, 0.80)
     else:
         bias = "NEUTRAL / TRANSITION (Mixed Daily EMAs)"
+        call_mults = (0.35, 0.65)
+        put_mults = (0.35, 0.65)
 
-    # Determine which upcoming trading day this gameplan is for
+    # ATR + Trend + Structural Confluence Target Selection
+    min_call_t1 = round(call_mults[0] * daily_atr, 0)
+    min_call_t2 = round(call_mults[1] * daily_atr, 0)
+
+    all_res = sorted(set([r1, r2, pdh, pwh, swing_5d_high, swing_20d_high]))
+    valid_res_t1 = [lvl for lvl in all_res if lvl >= vah + min_call_t1]
+    call_t1 = valid_res_t1[0] if valid_res_t1 else round(vah + min_call_t1, 2)
+
+    valid_res_t2 = [lvl for lvl in all_res if lvl >= max(vah + min_call_t2, call_t1 + (0.25 * daily_atr))]
+    call_t2 = valid_res_t2[0] if valid_res_t2 else round(vah + min_call_t2, 2)
+
+    min_put_t1 = round(put_mults[0] * daily_atr, 0)
+    min_put_t2 = round(put_mults[1] * daily_atr, 0)
+
+    all_sup = sorted(set([s1, s2, pdl, pwl, swing_5d_low, swing_20d_low]), reverse=True)
+    valid_sup_t1 = [lvl for lvl in all_sup if lvl <= val - min_put_t1]
+    put_t1 = valid_sup_t1[0] if valid_sup_t1 else round(val - min_put_t1, 2)
+
+    valid_sup_t2 = [lvl for lvl in all_sup if lvl <= min(val - min_put_t2, put_t1 - (0.25 * daily_atr))]
+    put_t2 = valid_sup_t2[0] if valid_sup_t2 else round(val - min_put_t2, 2)
+
+    call_str = f"{call_t1:.2f} (+{call_t1 - vah:.0f} pts) / {call_t2:.2f} (+{call_t2 - vah:.0f} pts)"
+    put_str = f"{put_t1:.2f} (-{val - put_t1:.0f} pts) / {put_t2:.2f} (-{val - put_t2:.0f} pts)"
+
+    # Determine upcoming trading day
     target_day = last_session_date + datetime.timedelta(days=1)
     while target_day.weekday() >= 5:
         target_day += datetime.timedelta(days=1)
@@ -168,8 +209,8 @@ def run_daily_briefing():
         f"• S1: {s1}\n"
         f"• S2 / 5D Low: {s2} | {swing_5d_low}\n\n"
         f"💡 How to Use Tomorrow:\n"
-        f"• Above {vah} -> Favor CALL breakouts toward {r1} / {pdh}\n"
-        f"• Below {val} -> Favor PUT breakdowns toward {pdl} / {s1}\n"
+        f"• Above {vah} -> Favor CALL breakouts toward {call_str}\n"
+        f"• Below {val} -> Favor PUT breakdowns toward {put_str}\n"
         f"• Inside {val}–{vah} -> Choppy value zone; be selective near {poc}"
     )
 
