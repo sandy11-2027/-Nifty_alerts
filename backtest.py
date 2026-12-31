@@ -40,10 +40,10 @@ def check_candle(row):
     low_p = float(row["Low"])
     spot = float(row["Close"])
 
-    ema12, ema24, ema72 = float(row["EMA_12"]), float(row["EMA_24"]), float(row["EMA_72"])
-    ema12_prev, ema24_prev, ema72_prev = (
+    ema12, ema36, ema72 = float(row["EMA_12"]), float(row["EMA_36"]), float(row["EMA_72"])
+    ema12_prev, ema36_prev, ema72_prev = (
         float(row["EMA_12_PREV"]),
-        float(row["EMA_24_PREV"]),
+        float(row["EMA_36_PREV"]),
         float(row["EMA_72_PREV"]),
     )
     macd_l, macd_s = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"])
@@ -53,10 +53,10 @@ def check_candle(row):
         return ""
 
     min_slope = 0.04 * atr
-    ema_rising = ((ema12 - ema12_prev) > min_slope) and (ema24 > ema24_prev)
-    ema_falling = ((ema12_prev - ema12) > min_slope) and (ema24 < ema24_prev)
+    ema_rising = ((ema12 - ema12_prev) > min_slope) and (ema36 > ema36_prev)
+    ema_falling = ((ema12_prev - ema12) > min_slope) and (ema36 < ema36_prev)
 
-    not_overextended = abs(spot - ema24) <= (1.8 * atr)
+    not_overextended = abs(spot - ema36) <= (1.8 * atr)
 
     candle_range = high_p - low_p
     if candle_range <= 0:
@@ -67,7 +67,7 @@ def check_candle(row):
     # Allow breakout candles closing within 0.15 ATR of EMA 72
     if (
         (spot >= ema72 - (0.15 * atr))
-        and (spot > ema12 > ema24)
+        and (spot > ema12 > ema36)
         and ema_rising
         and (macd_l > macd_s)
         and strong_bull_body
@@ -77,7 +77,7 @@ def check_candle(row):
 
     if (
         (spot <= ema72 + (0.15 * atr))
-        and (spot < ema12 < ema24)
+        and (spot < ema12 < ema36)
         and ema_falling
         and (macd_l < macd_s)
         and strong_bear_body
@@ -102,11 +102,11 @@ def run_60day_backtest():
     df = df[(df.index.time >= datetime.time(9, 15)) & (df.index.time <= datetime.time(15, 30))]
 
     df["EMA_12"] = ta.ema(df["Close"], length=12)
-    df["EMA_24"] = ta.ema(df["Close"], length=24)
+    df["EMA_36"] = ta.ema(df["Close"], length=36)
     df["EMA_72"] = ta.ema(df["Close"], length=72)
 
     df["EMA_12_PREV"] = df["EMA_12"].shift(1)
-    df["EMA_24_PREV"] = df["EMA_24"].shift(1)
+    df["EMA_36_PREV"] = df["EMA_36"].shift(1)
     df["EMA_72_PREV"] = df["EMA_72"].shift(1)
 
     macd = ta.macd(df["Close"], fast=12, slow=26, signal=9)
@@ -225,7 +225,7 @@ def run_60day_backtest():
         net_r = round(sum(trade_rs), 1)
         month_summary = " | ".join([f"{m}: {r:+.1f}R" for m, r in monthly_r.items()])
         header = (
-            f"60-Day EMA 12/24/72 + MACD ({total} Signals)\n"
+            f"60-Day EMA 12/36/72 + MACD ({total} Signals)\n"
             f"Wins: {wins} | Losses: {losses} | Win Rate: {win_rate}%\n"
             f"Net R-Multiple: {net_r:+.1f}R\n"
             f"By Month: {month_summary}\n\n"
@@ -233,7 +233,7 @@ def run_60day_backtest():
         )
         report = header + "\n".join(results[-20:])
     else:
-        report = "60-Day EMA 12/24/72 + MACD: 0 signals found."
+        report = "60-Day EMA 12/36/72 + MACD: 0 signals found."
 
     send_telegram_alert(report)
 
