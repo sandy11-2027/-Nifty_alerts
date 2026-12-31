@@ -48,12 +48,12 @@ def check_candle(row):
     if pd.isna(ema50_prev) or pd.isna(atr):
         return ""
 
-    # 1. Zero-lag EMA 9/20 velocity + non-opposing EMA 50 slope (allows box breakouts like Dec 22 11:35)
+    # 1. Zero-lag EMA 9/20 velocity (EMA 50 position checked below without lagging slope requirement)
     min_slope = 0.04 * atr
-    ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev) and (ema50 >= ema50_prev)
-    ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev) and (ema50 <= ema50_prev)
+    ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev)
+    ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev)
 
-    # 2. Relaxed overextension cap (1.8 ATR): allows strong morning impulse waves like Dec 22 09:40
+    # 2. Overextension cap (1.8 ATR)
     not_overextended = abs(spot - ema20) <= (1.8 * atr)
 
     # 3. Solid trigger candle body (>= 40% of candle range)
@@ -169,7 +169,7 @@ def run_check():
         if hi >= float(row["EMA_9"]):
             armed["PUT"] = True
 
-        # Entry window: 09:40 to 14:20 IST across all weekdays (including Thursday)
+        # Entry window: 09:40 to 14:20 IST across all weekdays (no midday break)
         in_session = datetime.time(9, 40) <= rt <= datetime.time(14, 20)
         if not in_session or daily_sl_count >= 2 or daily_trade_count >= 3:
             continue
@@ -194,7 +194,8 @@ def run_check():
 
             open_trades.append({"dir": sig, "sl": sl, "target": target})
 
-            if idx == len(today_df) - 1:
+            # Trigger alert if signal fired on either of the last 2 closed candles (protects against GitHub cron delay)
+            if idx >= len(today_df) - 2:
                 triggered_today = (sig, row, sl, target, r_reward, ts)
 
     if triggered_today:
@@ -213,7 +214,7 @@ def run_check():
             f"Trade: #{daily_trade_count}/3 | SLs: {daily_sl_count}/2\n"
             f"Spot: {spot:.2f} | Buy: {strike}\n"
             f"Spot SL: {sl} (-1R) | Target: {target} (+{r_reward}R)\n\n"
-            f"- EMA 50 Trend: {ema50:.1f} ({'Rising/Flat' if is_call else 'Falling/Flat'})\n"
+            f"- EMA 50 Level: {ema50:.1f} ({'Above' if is_call else 'Below'} EMA 50)\n"
             f"- EMA 9/20: {ema9:.1f} {'>' if is_call else '<'} {ema20:.1f}\n"
             f"- MACD: {macd_l:.2f} {'>' if is_call else '<'} Signal {macd_s:.2f}\n"
             f"- ATR (14): {atr:.1f} pts"
