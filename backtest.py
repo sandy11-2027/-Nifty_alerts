@@ -56,7 +56,6 @@ def check_candle(row):
     ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev)
     ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev)
 
-    # Keep 1.8 ATR overextension cap to avoid chasing late moves
     not_overextended = abs(spot - ema20) <= (1.8 * atr)
 
     candle_range = high_p - low_p
@@ -65,7 +64,7 @@ def check_candle(row):
     strong_bull_body = (spot - open_p) >= (0.40 * candle_range)
     strong_bear_body = (open_p - spot) >= (0.40 * candle_range)
 
-    # Allow breakout candles closing within 0.15 ATR of EMA 50 (catches 12:50 PM style pierces)
+    # Allow breakout candles closing within 0.15 ATR of EMA 50
     if (
         (spot >= ema50 - (0.15 * atr))
         and (spot > ema9 > ema20)
@@ -99,6 +98,9 @@ def run_60day_backtest():
 
     df.index = df.index.tz_convert(IST)
 
+    # Filter strictly to regular NSE session hours (09:15 to 15:30 IST)
+    df = df[(df.index.time >= datetime.time(9, 15)) & (df.index.time <= datetime.time(15, 30))]
+
     df["EMA_9"] = ta.ema(df["Close"], length=9)
     df["EMA_20"] = ta.ema(df["Close"], length=20)
     df["EMA_50"] = ta.ema(df["Close"], length=50)
@@ -113,14 +115,13 @@ def run_60day_backtest():
     df["ATR_14"] = ta.atr(df["High"], df["Low"], df["Close"], length=14)
 
     results = []
+    trade_rs = []
     monthly_r = {}
     last_signal_time = {"CALL": None, "PUT": None}
     armed = {"CALL": True, "PUT": True}
-    banned_dir = {"CALL": False, "PUT": False}
     current_day = None
     daily_sl_count = 0
     daily_trade_count = 0
-    net_r = 0.0
 
     for i in range(1, len(df)):
         row = df.iloc[i]
@@ -133,7 +134,6 @@ def run_60day_backtest():
         if ts.date() != current_day:
             current_day = ts.date()
             armed = {"CALL": True, "PUT": True}
-            banned_dir = {"CALL": False, "PUT": False}
             daily_sl_count = 0
             daily_trade_count = 0
 
@@ -142,14 +142,14 @@ def run_60day_backtest():
         if float(row["High"]) >= float(row["EMA_9"]):
             armed["PUT"] = True
 
-        # Entry window: 09:40 to 14:20 IST, max 3 SLs & max 5 trades/day
+        # Entry window: 09:40 to 14:20 IST, max 3 SLs & max 5 trades/day (no direction ban)
         in_session = datetime.time(9, 40) <= t <= datetime.time(14, 20)
         if not in_session or daily_sl_count >= 3 or daily_trade_count >= 5:
             continue
 
         sig = check_candle(row)
 
-        if sig != "" and armed[sig] and not banned_dir[sig]:
+        if sig != "" and armed[sig]:
             if last_signal_time[sig] is not None:
                 if (ts - last_signal_time[sig]).total_seconds() / 60.0 < 15:
                     continue
@@ -161,58 +161,78 @@ def run_60day_backtest():
 
             spot = float(row["Close"])
             atr = float(row["ATR_14"])
+            risk = 1.5 * atr
             is_morning = t < datetime.time(12, 0)
             target_mult = 3.0 if is_morning else 2.25
             r_reward = 2.0 if is_morning else 1.5
 
-            sl = round(spot - (1.5 * atr), 2) if is_call else round(spot + (1.5 * atr), 2)
+            sl = round(spot - risk, 2) if is_call else round(spot + risk, 2)
             target = round(spot + (target_mult * atr), 2) if is_call else round(spot - (target_mult * atr), 2)
             strike = get_recommended_strike(spot, sig, weekday)
 
             same_day_rest = df.iloc[i + 1:]
-            same_day_rest = same_day_rest[same_day_rest.index.date == ts.date()]
-            outcome = "Open at Close"
+            same_day_rest = same_day_rest[
+                (same_day_rest.index.date == ts.date())
+                & (same_day_rest.index.time <= datetime.time(15, 30))
+            ]
+
+            trade_r = None
+            outcome = ""
+
             for _, future_row in same_day_rest.iterrows():
                 hi, lo = float(future_row["High"]), float(future_row["Low"])
                 if is_call:
                     if lo <= sl:
-                        outcome = "SL Hit (-1R)"
-                        net_r -= 1.0
-                        monthly_r[month_key] -= 1.0
+                        trade_r = -1.0
+                        outcome = "SL Hit (-1.0R)"
                         daily_sl_count += 1
-                        banned_dir[sig] = True
                         break
                     if hi >= target:
-                        outcome = f"Target Hit (+{r_reward}R)"
-                        net_r += r_reward
-                        monthly_r[month_key] += r_reward
+                        trade_r = r_reward
+                        outcome = f"Target Hit (+{r_reward:.1f}R)"
                         break
                 else:
                     if hi >= sl:
-                        outcome = "SL Hit (-1R)"
-                        net_r -= 1.0
-                        monthly_r[month_key] -= 1.0
+                        trade_r = -1.0
+                        outcome = "SL Hit (-1.0R)"
                         daily_sl_count += 1
-                        banned_dir[sig] = True
                         break
                     if lo <= target:
-                        outcome = f"Target Hit (+{r_reward}R)"
-                        net_r += r_reward
-                        monthly_r[month_key] += r_reward
+                        trade_r = r_reward
+                        outcome = f"Target Hit (+{r_reward:.1f}R)"
                         break
+
+            # Force close at 15:30 IST (or last available candle of the session)
+            if trade_r is None:
+                if not same_day_rest.empty:
+                    eod_close = float(same_day_rest.iloc[-1]["Close"])
+                    eod_time = same_day_rest.index[-1].strftime("%H:%M")
+                else:
+                    eod_close = spot
+                    eod_time = ts.strftime("%H:%M")
+
+                raw_r = (eod_close - spot) / risk if is_call else (spot - eod_close) / risk
+                trade_r = round(raw_r, 2)
+                outcome = f"15:30 Exit ({trade_r:+.2f}R @ {eod_close:.0f})"
+                if trade_r <= -1.0:
+                    daily_sl_count += 1
+
+            trade_rs.append(trade_r)
+            monthly_r[month_key] += trade_r
 
             line = f"- {ts.strftime('%b %d %H:%M')} {sig} | {spot:.0f} (SL:{sl:.0f} TP:{target:.0f}) | {strike} -> {outcome}"
             print(line)
             results.append(line)
 
     if results:
-        wins = sum(1 for r in results if "Target Hit" in r)
-        losses = sum(1 for r in results if "SL Hit" in r)
-        closed = wins + losses
-        win_rate = round((wins / closed) * 100, 1) if closed > 0 else 0
+        total = len(trade_rs)
+        wins = sum(1 for r in trade_rs if r > 0)
+        losses = sum(1 for r in trade_rs if r < 0)
+        win_rate = round((wins / total) * 100, 1) if total > 0 else 0.0
+        net_r = round(sum(trade_rs), 1)
         month_summary = " | ".join([f"{m}: {r:+.1f}R" for m, r in monthly_r.items()])
         header = (
-            f"60-Day Live-Synced EMA+MACD ({len(results)} Signals)\n"
+            f"60-Day Live-Synced EMA+MACD ({total} Signals)\n"
             f"Wins: {wins} | Losses: {losses} | Win Rate: {win_rate}%\n"
             f"Net R-Multiple: {net_r:+.1f}R\n"
             f"By Month: {month_summary}\n\n"
