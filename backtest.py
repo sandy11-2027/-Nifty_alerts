@@ -52,8 +52,16 @@ def check_candle(row):
     candle_range = high_p - low_p
     if candle_range <= 0:
         return ""
-    strong_bull_body = (spot - open_p) >= (0.40 * candle_range)
-    strong_bear_body = (open_p - spot) >= (0.40 * candle_range)
+
+    # Option A: >= 25% body OR closing in the top/bottom 30% of the bar in trend direction
+    strong_bull_body = (spot > open_p) and (
+        ((spot - open_p) >= (0.25 * candle_range))
+        or ((spot - low_p) >= (0.70 * candle_range))
+    )
+    strong_bear_body = (spot < open_p) and (
+        ((open_p - spot) >= (0.25 * candle_range))
+        or ((high_p - spot) >= (0.70 * candle_range))
+    )
 
     # Allow breakout candles closing within 0.15 ATR of EMA 72 (EMA slope filter removed)
     if (
@@ -237,7 +245,7 @@ def run_60day_backtest():
         net_r = round(sum(trade_rs), 1)
         month_summary = " | ".join([f"{m}: {r:+.1f}R" for m, r in monthly_r.items()])
         header = (
-            f"60-Day EMA 12/36/72 + MACD (No Overlap, 2-SL Cap) ({total} Signals)\n"
+            f"60-Day EMA 12/36/72 + MACD (Option A Body, 2-SL Cap) ({total} Signals)\n"
             f"Wins: {wins} | Losses: {losses} | Win Rate: {win_rate}%\n"
             f"Net R-Multiple: {net_r:+.1f}R\n"
             f"By Month: {month_summary}\n\n"
