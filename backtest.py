@@ -40,23 +40,23 @@ def check_candle(row):
     low_p = float(row["Low"])
     spot = float(row["Close"])
 
-    ema9, ema20, ema50 = float(row["EMA_9"]), float(row["EMA_20"]), float(row["EMA_50"])
-    ema9_prev, ema20_prev, ema50_prev = (
-        float(row["EMA_9_PREV"]),
-        float(row["EMA_20_PREV"]),
-        float(row["EMA_50_PREV"]),
+    ema12, ema24, ema72 = float(row["EMA_12"]), float(row["EMA_24"]), float(row["EMA_72"])
+    ema12_prev, ema24_prev, ema72_prev = (
+        float(row["EMA_12_PREV"]),
+        float(row["EMA_24_PREV"]),
+        float(row["EMA_72_PREV"]),
     )
     macd_l, macd_s = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"])
     atr = float(row["ATR_14"])
 
-    if pd.isna(ema50_prev) or pd.isna(atr):
+    if pd.isna(ema72_prev) or pd.isna(atr):
         return ""
 
     min_slope = 0.04 * atr
-    ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev)
-    ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev)
+    ema_rising = ((ema12 - ema12_prev) > min_slope) and (ema24 > ema24_prev)
+    ema_falling = ((ema12_prev - ema12) > min_slope) and (ema24 < ema24_prev)
 
-    not_overextended = abs(spot - ema20) <= (1.8 * atr)
+    not_overextended = abs(spot - ema24) <= (1.8 * atr)
 
     candle_range = high_p - low_p
     if candle_range <= 0:
@@ -64,10 +64,10 @@ def check_candle(row):
     strong_bull_body = (spot - open_p) >= (0.40 * candle_range)
     strong_bear_body = (open_p - spot) >= (0.40 * candle_range)
 
-    # Allow breakout candles closing within 0.15 ATR of EMA 50
+    # Allow breakout candles closing within 0.15 ATR of EMA 72
     if (
-        (spot >= ema50 - (0.15 * atr))
-        and (spot > ema9 > ema20)
+        (spot >= ema72 - (0.15 * atr))
+        and (spot > ema12 > ema24)
         and ema_rising
         and (macd_l > macd_s)
         and strong_bull_body
@@ -76,8 +76,8 @@ def check_candle(row):
         return "CALL"
 
     if (
-        (spot <= ema50 + (0.15 * atr))
-        and (spot < ema9 < ema20)
+        (spot <= ema72 + (0.15 * atr))
+        and (spot < ema12 < ema24)
         and ema_falling
         and (macd_l < macd_s)
         and strong_bear_body
@@ -101,13 +101,13 @@ def run_60day_backtest():
     # Filter strictly to regular NSE session hours (09:15 to 15:30 IST)
     df = df[(df.index.time >= datetime.time(9, 15)) & (df.index.time <= datetime.time(15, 30))]
 
-    df["EMA_9"] = ta.ema(df["Close"], length=9)
-    df["EMA_20"] = ta.ema(df["Close"], length=20)
-    df["EMA_50"] = ta.ema(df["Close"], length=50)
+    df["EMA_12"] = ta.ema(df["Close"], length=12)
+    df["EMA_24"] = ta.ema(df["Close"], length=24)
+    df["EMA_72"] = ta.ema(df["Close"], length=72)
 
-    df["EMA_9_PREV"] = df["EMA_9"].shift(1)
-    df["EMA_20_PREV"] = df["EMA_20"].shift(1)
-    df["EMA_50_PREV"] = df["EMA_50"].shift(1)
+    df["EMA_12_PREV"] = df["EMA_12"].shift(1)
+    df["EMA_24_PREV"] = df["EMA_24"].shift(1)
+    df["EMA_72_PREV"] = df["EMA_72"].shift(1)
 
     macd = ta.macd(df["Close"], fast=12, slow=26, signal=9)
     df["MACD_LINE"] = macd["MACD_12_26_9"]
@@ -135,9 +135,10 @@ def run_60day_backtest():
             armed = {"CALL": True, "PUT": True}
             daily_trade_count = 0
 
-        if float(row["Low"]) <= float(row["EMA_9"]):
+        # Re-arm on pullback to EMA 12
+        if float(row["Low"]) <= float(row["EMA_12"]):
             armed["CALL"] = True
-        if float(row["High"]) >= float(row["EMA_9"]):
+        if float(row["High"]) >= float(row["EMA_12"]):
             armed["PUT"] = True
 
         # Entry window: 09:45 to 14:20 IST, up to 5 trades/day (no SL cap or direction ban)
@@ -224,7 +225,7 @@ def run_60day_backtest():
         net_r = round(sum(trade_rs), 1)
         month_summary = " | ".join([f"{m}: {r:+.1f}R" for m, r in monthly_r.items()])
         header = (
-            f"60-Day Live-Synced EMA+MACD ({total} Signals)\n"
+            f"60-Day EMA 12/24/72 + MACD ({total} Signals)\n"
             f"Wins: {wins} | Losses: {losses} | Win Rate: {win_rate}%\n"
             f"Net R-Multiple: {net_r:+.1f}R\n"
             f"By Month: {month_summary}\n\n"
@@ -232,7 +233,7 @@ def run_60day_backtest():
         )
         report = header + "\n".join(results[-20:])
     else:
-        report = "60-Day Live-Synced EMA+MACD: 0 signals found."
+        report = "60-Day EMA 12/24/72 + MACD: 0 signals found."
 
     send_telegram_alert(report)
 
