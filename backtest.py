@@ -11,6 +11,10 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 IST = pytz.timezone("Asia/Kolkata")
 
 def send_telegram_alert(message):
+    print("\n--- TELEGRAM BACKTEST REPORT ---\n" + message)
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("Missing Telegram secrets.")
+        return
     host = ".".join(["api", "telegram", "org"])
     url = f"https://{host}/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message[:3800]}
@@ -19,11 +23,11 @@ def send_telegram_alert(message):
 
 def get_recommended_strike(spot_price, direction, weekday):
     atm_strike = round(spot_price / 50) * 50
-    if weekday in (0, 1, 4):
+    if weekday in (0, 1, 4):   # Mon, Tue, Fri -> ATM
         step, tag = 0, "ATM"
-    elif weekday == 2:
+    elif weekday == 2:         # Wednesday -> 1-Step ITM
         step, tag = 50, "1-Step ITM"
-    else:
+    else:                      # Thursday -> 2-Step ITM
         step, tag = 100, "2-Step ITM"
 
     strike = atm_strike - step if direction == "CALL" else atm_strike + step
@@ -48,12 +52,12 @@ def check_candle(row):
     if pd.isna(ema50_prev) or pd.isna(atr):
         return ""
 
-    # 1. Zero-lag EMA 9/20 velocity + non-opposing EMA 50 slope (allows box breakouts like Dec 22 11:35)
+    # 1. Zero-lag EMA 9/20 velocity (EMA 50 position checked below without lagging slope requirement)
     min_slope = 0.04 * atr
-    ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev) and (ema50 >= ema50_prev)
-    ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev) and (ema50 <= ema50_prev)
+    ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev)
+    ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev)
 
-    # 2. Relaxed overextension cap (1.8 ATR): allows strong morning impulse waves like Dec 22 09:40
+    # 2. Overextension cap (1.8 ATR)
     not_overextended = abs(spot - ema20) <= (1.8 * atr)
 
     # 3. Solid trigger candle body (>= 40% of candle range)
@@ -135,18 +139,19 @@ def run_60day_backtest():
             daily_sl_count = 0
             daily_trade_count = 0
 
-        # Re-arm on pullback to EMA 9
+        # Re-arm on pullback to EMA 9 (exact match to live bot.py)
         if float(row["Low"]) <= float(row["EMA_9"]):
             armed["CALL"] = True
         if float(row["High"]) >= float(row["EMA_9"]):
             armed["PUT"] = True
 
-        # Session window: 09:40 to 14:20 IST across all weekdays (synced with live bot.py)
+        # Continuous window: 09:40 to 14:20 IST across all weekdays, max 2 SLs & max 3 trades/day
         in_session = datetime.time(9, 40) <= t <= datetime.time(14, 20)
         if not in_session or daily_sl_count >= 2 or daily_trade_count >= 3:
             continue
 
         sig = check_candle(row)
+
         if sig != "" and armed[sig] and not banned_dir[sig]:
             if last_signal_time[sig] is not None:
                 if (ts - last_signal_time[sig]).total_seconds() / 60.0 < 15:
@@ -155,10 +160,10 @@ def run_60day_backtest():
             last_signal_time[sig] = ts
             armed[sig] = False
             daily_trade_count += 1
-            is_call = sig == "CALL"
+            is_call = (sig == "CALL")
+
             spot = float(row["Close"])
             atr = float(row["ATR_14"])
-
             is_morning = t < datetime.time(12, 0)
             target_mult = 3.0 if is_morning else 2.25
             r_reward = 2.0 if is_morning else 1.5
@@ -167,7 +172,7 @@ def run_60day_backtest():
             target = round(spot + (target_mult * atr), 2) if is_call else round(spot - (target_mult * atr), 2)
             strike = get_recommended_strike(spot, sig, weekday)
 
-            same_day_rest = df.iloc[i + 1 :]
+            same_day_rest = df.iloc[i + 1:]
             same_day_rest = same_day_rest[same_day_rest.index.date == ts.date()]
             outcome = "Open at Close"
             for _, future_row in same_day_rest.iterrows():
@@ -199,7 +204,7 @@ def run_60day_backtest():
                         monthly_r[month_key] += r_reward
                         break
 
-            line = f"- {ts.strftime('%b %d %H:%M')} {sig} | {spot:.0f} | {strike} -> {outcome}"
+            line = f"- {ts.strftime('%b %d %H:%M')} {sig} | {spot:.0f} (SL:{sl:.0f} TP:{target:.0f}) | {strike} -> {outcome}"
             print(line)
             results.append(line)
 
@@ -210,7 +215,7 @@ def run_60day_backtest():
         win_rate = round((wins / closed) * 100, 1) if closed > 0 else 0
         month_summary = " | ".join([f"{m}: {r:+.1f}R" for m, r in monthly_r.items()])
         header = (
-            f"60-Day Refined EMA50 + EMA9/20 + MACD (09:40-14:20: {len(results)} Signals)\n"
+            f"60-Day Live-Synced EMA+MACD ({len(results)} Signals)\n"
             f"Wins: {wins} | Losses: {losses} | Win Rate: {win_rate}%\n"
             f"Net R-Multiple: {net_r:+.1f}R\n"
             f"By Month: {month_summary}\n\n"
@@ -218,7 +223,7 @@ def run_60day_backtest():
         )
         report = header + "\n".join(results[-20:])
     else:
-        report = "60-Day Refined EMA50 + EMA9/20 + MACD: 0 signals found."
+        report = "60-Day Live-Synced EMA+MACD: 0 signals found."
 
     send_telegram_alert(report)
 
