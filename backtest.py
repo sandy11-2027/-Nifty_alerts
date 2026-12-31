@@ -41,20 +41,11 @@ def check_candle(row):
     spot = float(row["Close"])
 
     ema12, ema36, ema72 = float(row["EMA_12"]), float(row["EMA_36"]), float(row["EMA_72"])
-    ema12_prev, ema36_prev, ema72_prev = (
-        float(row["EMA_12_PREV"]),
-        float(row["EMA_36_PREV"]),
-        float(row["EMA_72_PREV"]),
-    )
     macd_l, macd_s = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"])
     atr = float(row["ATR_14"])
 
-    if pd.isna(ema72_prev) or pd.isna(atr):
+    if pd.isna(ema72) or pd.isna(atr):
         return ""
-
-    min_slope = 0.04 * atr
-    ema_rising = ((ema12 - ema12_prev) > min_slope) and (ema36 > ema36_prev)
-    ema_falling = ((ema12_prev - ema12) > min_slope) and (ema36 < ema36_prev)
 
     not_overextended = abs(spot - ema36) <= (1.8 * atr)
 
@@ -64,11 +55,10 @@ def check_candle(row):
     strong_bull_body = (spot - open_p) >= (0.40 * candle_range)
     strong_bear_body = (open_p - spot) >= (0.40 * candle_range)
 
-    # Allow breakout candles closing within 0.15 ATR of EMA 72
+    # Allow breakout candles closing within 0.15 ATR of EMA 72 (EMA slope filter removed)
     if (
         (spot >= ema72 - (0.15 * atr))
         and (spot > ema12 > ema36)
-        and ema_rising
         and (macd_l > macd_s)
         and strong_bull_body
         and not_overextended
@@ -78,7 +68,6 @@ def check_candle(row):
     if (
         (spot <= ema72 + (0.15 * atr))
         and (spot < ema12 < ema36)
-        and ema_falling
         and (macd_l < macd_s)
         and strong_bear_body
         and not_overextended
@@ -105,10 +94,6 @@ def run_60day_backtest():
     df["EMA_36"] = ta.ema(df["Close"], length=36)
     df["EMA_72"] = ta.ema(df["Close"], length=72)
 
-    df["EMA_12_PREV"] = df["EMA_12"].shift(1)
-    df["EMA_36_PREV"] = df["EMA_36"].shift(1)
-    df["EMA_72_PREV"] = df["EMA_72"].shift(1)
-
     macd = ta.macd(df["Close"], fast=12, slow=26, signal=9)
     df["MACD_LINE"] = macd["MACD_12_26_9"]
     df["MACD_SIGNAL"] = macd["MACDs_12_26_9"]
@@ -119,6 +104,8 @@ def run_60day_backtest():
     monthly_r = {}
     last_signal_time = {"CALL": None, "PUT": None}
     armed = {"CALL": True, "PUT": True}
+    active_until = {"CALL": None, "PUT": None}
+    sl_timestamps = {"CALL": [], "PUT": []}
     current_day = None
     daily_trade_count = 0
 
@@ -133,22 +120,37 @@ def run_60day_backtest():
         if ts.date() != current_day:
             current_day = ts.date()
             armed = {"CALL": True, "PUT": True}
+            active_until = {"CALL": None, "PUT": None}
+            sl_timestamps = {"CALL": [], "PUT": []}
             daily_trade_count = 0
 
-        # Re-arm on pullback to EMA 12
-        if float(row["Low"]) <= float(row["EMA_12"]):
-            armed["CALL"] = True
-        if float(row["High"]) >= float(row["EMA_12"]):
-            armed["PUT"] = True
+        # Re-arm on pullback to EMA 12 (only after any open trade in that direction has closed)
+        if active_until["CALL"] is None or ts >= active_until["CALL"]:
+            if float(row["Low"]) <= float(row["EMA_12"]):
+                armed["CALL"] = True
 
-        # Entry window: 09:45 to 14:20 IST, up to 5 trades/day (no SL cap or direction ban)
+        if active_until["PUT"] is None or ts >= active_until["PUT"]:
+            if float(row["High"]) >= float(row["EMA_12"]):
+                armed["PUT"] = True
+
+        # Entry window: 09:45 to 14:20 IST, up to 5 trades/day
         in_session = datetime.time(9, 45) <= t <= datetime.time(14, 20)
         if not in_session or daily_trade_count >= 5:
             continue
 
         sig = check_candle(row)
 
-        if sig != "" and armed[sig]:
+        if sig != "":
+            # 1. Prevent overlapping trades in the same direction
+            if active_until[sig] is not None and ts < active_until[sig]:
+                continue
+
+            # 2. Check realized Stop Losses up to the current timestamp (max 2 per direction)
+            realized_sls = sum(1 for sl_ts in sl_timestamps[sig] if sl_ts <= ts)
+            if not armed[sig] or realized_sls >= 2:
+                continue
+
+            # 3. Enforce 15-minute cooldown between entries in the same direction
             if last_signal_time[sig] is not None:
                 if (ts - last_signal_time[sig]).total_seconds() / 60.0 < 15:
                     continue
@@ -177,39 +179,49 @@ def run_60day_backtest():
 
             trade_r = None
             outcome = ""
+            exit_ts = ts
 
-            for _, future_row in same_day_rest.iterrows():
+            for future_ts, future_row in same_day_rest.iterrows():
                 hi, lo = float(future_row["High"]), float(future_row["Low"])
                 if is_call:
                     if lo <= sl:
                         trade_r = -1.0
-                        outcome = "SL Hit (-1.0R)"
+                        exit_ts = future_ts
+                        sl_timestamps[sig].append(exit_ts)
+                        outcome = f"SL Hit (-1.0R @ {exit_ts.strftime('%H:%M')})"
                         break
                     if hi >= target:
                         trade_r = r_reward
-                        outcome = f"Target Hit (+{r_reward:.1f}R)"
+                        exit_ts = future_ts
+                        outcome = f"Target Hit (+{r_reward:.1f}R @ {exit_ts.strftime('%H:%M')})"
                         break
                 else:
                     if hi >= sl:
                         trade_r = -1.0
-                        outcome = "SL Hit (-1.0R)"
+                        exit_ts = future_ts
+                        sl_timestamps[sig].append(exit_ts)
+                        outcome = f"SL Hit (-1.0R @ {exit_ts.strftime('%H:%M')})"
                         break
                     if lo <= target:
                         trade_r = r_reward
-                        outcome = f"Target Hit (+{r_reward:.1f}R)"
+                        exit_ts = future_ts
+                        outcome = f"Target Hit (+{r_reward:.1f}R @ {exit_ts.strftime('%H:%M')})"
                         break
 
             # Force close at 15:30 IST
             if trade_r is None:
                 if not same_day_rest.empty:
                     eod_close = float(same_day_rest.iloc[-1]["Close"])
+                    exit_ts = same_day_rest.index[-1]
                 else:
                     eod_close = spot
+                    exit_ts = ts
 
                 raw_r = (eod_close - spot) / risk if is_call else (spot - eod_close) / risk
                 trade_r = round(raw_r, 2)
                 outcome = f"15:30 Exit ({trade_r:+.2f}R @ {eod_close:.0f})"
 
+            active_until[sig] = exit_ts
             trade_rs.append(trade_r)
             monthly_r[month_key] += trade_r
 
@@ -225,7 +237,7 @@ def run_60day_backtest():
         net_r = round(sum(trade_rs), 1)
         month_summary = " | ".join([f"{m}: {r:+.1f}R" for m, r in monthly_r.items()])
         header = (
-            f"60-Day EMA 12/36/72 + MACD ({total} Signals)\n"
+            f"60-Day EMA 12/36/72 + MACD (No Overlap, 2-SL Cap) ({total} Signals)\n"
             f"Wins: {wins} | Losses: {losses} | Win Rate: {win_rate}%\n"
             f"Net R-Multiple: {net_r:+.1f}R\n"
             f"By Month: {month_summary}\n\n"
