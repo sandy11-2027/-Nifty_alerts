@@ -119,9 +119,7 @@ def run_60day_backtest():
     monthly_r = {}
     last_signal_time = {"CALL": None, "PUT": None}
     armed = {"CALL": True, "PUT": True}
-    dir_sl_count = {"CALL": 0, "PUT": 0}
     current_day = None
-    daily_sl_count = 0
     daily_trade_count = 0
 
     for i in range(1, len(df)):
@@ -135,8 +133,6 @@ def run_60day_backtest():
         if ts.date() != current_day:
             current_day = ts.date()
             armed = {"CALL": True, "PUT": True}
-            dir_sl_count = {"CALL": 0, "PUT": 0}
-            daily_sl_count = 0
             daily_trade_count = 0
 
         if float(row["Low"]) <= float(row["EMA_9"]):
@@ -144,15 +140,14 @@ def run_60day_backtest():
         if float(row["High"]) >= float(row["EMA_9"]):
             armed["PUT"] = True
 
-        # Entry window: 09:45 to 14:20 IST, max 3 total SLs & max 5 trades/day
+        # Entry window: 09:45 to 14:20 IST, up to 5 trades/day (no SL cap or direction ban)
         in_session = datetime.time(9, 45) <= t <= datetime.time(14, 20)
-        if not in_session or daily_sl_count >= 3 or daily_trade_count >= 5:
+        if not in_session or daily_trade_count >= 5:
             continue
 
         sig = check_candle(row)
 
-        # Ban direction only if 2 SLs occurred on that same side today
-        if sig != "" and armed[sig] and dir_sl_count[sig] < 2:
+        if sig != "" and armed[sig]:
             if last_signal_time[sig] is not None:
                 if (ts - last_signal_time[sig]).total_seconds() / 60.0 < 15:
                     continue
@@ -188,8 +183,6 @@ def run_60day_backtest():
                     if lo <= sl:
                         trade_r = -1.0
                         outcome = "SL Hit (-1.0R)"
-                        daily_sl_count += 1
-                        dir_sl_count[sig] += 1
                         break
                     if hi >= target:
                         trade_r = r_reward
@@ -199,8 +192,6 @@ def run_60day_backtest():
                     if hi >= sl:
                         trade_r = -1.0
                         outcome = "SL Hit (-1.0R)"
-                        daily_sl_count += 1
-                        dir_sl_count[sig] += 1
                         break
                     if lo <= target:
                         trade_r = r_reward
@@ -217,9 +208,6 @@ def run_60day_backtest():
                 raw_r = (eod_close - spot) / risk if is_call else (spot - eod_close) / risk
                 trade_r = round(raw_r, 2)
                 outcome = f"15:30 Exit ({trade_r:+.2f}R @ {eod_close:.0f})"
-                if trade_r <= -1.0:
-                    daily_sl_count += 1
-                    dir_sl_count[sig] += 1
 
             trade_rs.append(trade_r)
             monthly_r[month_key] += trade_r
