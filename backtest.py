@@ -40,7 +40,7 @@ def check_candle(row):
     low_p = float(row["Low"])
     spot = float(row["Close"])
 
-    ema12, ema36, ema72 = float(row["EMA_12"]), float(row["EMA_36"]), float(row["EMA_72"])
+    ema9, ema36, ema72 = float(row["EMA_9"]), float(row["EMA_36"]), float(row["EMA_72"])
     macd_l, macd_s = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"])
     atr = float(row["ATR_14"])
 
@@ -63,10 +63,10 @@ def check_candle(row):
         or ((high_p - spot) >= (0.70 * candle_range))
     )
 
-    # Allow breakout candles closing within 0.15 ATR of EMA 72 (EMA slope filter removed)
+    # Allow breakout candles closing within 0.15 ATR of EMA 72 (EMA 9/36/72 alignment)
     if (
         (spot >= ema72 - (0.15 * atr))
-        and (spot > ema12 > ema36)
+        and (spot > ema9 > ema36)
         and (macd_l > macd_s)
         and strong_bull_body
         and not_overextended
@@ -75,7 +75,7 @@ def check_candle(row):
 
     if (
         (spot <= ema72 + (0.15 * atr))
-        and (spot < ema12 < ema36)
+        and (spot < ema9 < ema36)
         and (macd_l < macd_s)
         and strong_bear_body
         and not_overextended
@@ -98,7 +98,7 @@ def run_60day_backtest():
     # Filter strictly to regular NSE session hours (09:15 to 15:30 IST)
     df = df[(df.index.time >= datetime.time(9, 15)) & (df.index.time <= datetime.time(15, 30))]
 
-    df["EMA_12"] = ta.ema(df["Close"], length=12)
+    df["EMA_9"] = ta.ema(df["Close"], length=9)
     df["EMA_36"] = ta.ema(df["Close"], length=36)
     df["EMA_72"] = ta.ema(df["Close"], length=72)
 
@@ -132,13 +132,13 @@ def run_60day_backtest():
             sl_timestamps = {"CALL": [], "PUT": []}
             daily_trade_count = 0
 
-        # Re-arm on pullback to EMA 12 (only after any open trade in that direction has closed)
+        # Re-arm on pullback to EMA 9 (only after any open trade in that direction has closed)
         if active_until["CALL"] is None or ts >= active_until["CALL"]:
-            if float(row["Low"]) <= float(row["EMA_12"]):
+            if float(row["Low"]) <= float(row["EMA_9"]):
                 armed["CALL"] = True
 
         if active_until["PUT"] is None or ts >= active_until["PUT"]:
-            if float(row["High"]) >= float(row["EMA_12"]):
+            if float(row["High"]) >= float(row["EMA_9"]):
                 armed["PUT"] = True
 
         # Entry window: 09:45 to 14:20 IST, up to 5 trades/day
@@ -245,7 +245,7 @@ def run_60day_backtest():
         net_r = round(sum(trade_rs), 1)
         month_summary = " | ".join([f"{m}: {r:+.1f}R" for m, r in monthly_r.items()])
         header = (
-            f"60-Day EMA 12/36/72 + MACD (Option A Body, 2-SL Cap) ({total} Signals)\n"
+            f"60-Day EMA 9/36/72 + MACD (Option A Body, 2-SL Cap) ({total} Signals)\n"
             f"Wins: {wins} | Losses: {losses} | Win Rate: {win_rate}%\n"
             f"Net R-Multiple: {net_r:+.1f}R\n"
             f"By Month: {month_summary}\n\n"
@@ -253,7 +253,7 @@ def run_60day_backtest():
         )
         report = header + "\n".join(results[-20:])
     else:
-        report = "60-Day EMA 12/36/72 + MACD: 0 signals found."
+        report = "60-Day EMA 9/36/72 + MACD: 0 signals found."
 
     send_telegram_alert(report)
 
