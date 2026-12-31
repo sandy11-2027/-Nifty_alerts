@@ -119,6 +119,7 @@ def run_60day_backtest():
     monthly_r = {}
     last_signal_time = {"CALL": None, "PUT": None}
     armed = {"CALL": True, "PUT": True}
+    banned_dir = {"CALL": False, "PUT": False}
     current_day = None
     daily_sl_count = 0
     daily_trade_count = 0
@@ -134,6 +135,7 @@ def run_60day_backtest():
         if ts.date() != current_day:
             current_day = ts.date()
             armed = {"CALL": True, "PUT": True}
+            banned_dir = {"CALL": False, "PUT": False}
             daily_sl_count = 0
             daily_trade_count = 0
 
@@ -142,14 +144,14 @@ def run_60day_backtest():
         if float(row["High"]) >= float(row["EMA_9"]):
             armed["PUT"] = True
 
-        # Entry window: 09:40 to 14:20 IST, max 3 SLs & max 5 trades/day (no direction ban)
-        in_session = datetime.time(9, 40) <= t <= datetime.time(14, 20)
-        if not in_session or daily_sl_count >= 3 or daily_trade_count >= 5:
+        # Entry window: 10:15 to 14:20 IST (skips opening chop), max 2 SLs & max 5 trades/day
+        in_session = datetime.time(10, 15) <= t <= datetime.time(14, 20)
+        if not in_session or daily_sl_count >= 2 or daily_trade_count >= 5:
             continue
 
         sig = check_candle(row)
 
-        if sig != "" and armed[sig]:
+        if sig != "" and armed[sig] and not banned_dir[sig]:
             if last_signal_time[sig] is not None:
                 if (ts - last_signal_time[sig]).total_seconds() / 60.0 < 15:
                     continue
@@ -186,6 +188,7 @@ def run_60day_backtest():
                         trade_r = -1.0
                         outcome = "SL Hit (-1.0R)"
                         daily_sl_count += 1
+                        banned_dir[sig] = True
                         break
                     if hi >= target:
                         trade_r = r_reward
@@ -196,26 +199,26 @@ def run_60day_backtest():
                         trade_r = -1.0
                         outcome = "SL Hit (-1.0R)"
                         daily_sl_count += 1
+                        banned_dir[sig] = True
                         break
                     if lo <= target:
                         trade_r = r_reward
                         outcome = f"Target Hit (+{r_reward:.1f}R)"
                         break
 
-            # Force close at 15:30 IST (or last available candle of the session)
+            # Force close at 15:30 IST
             if trade_r is None:
                 if not same_day_rest.empty:
                     eod_close = float(same_day_rest.iloc[-1]["Close"])
-                    eod_time = same_day_rest.index[-1].strftime("%H:%M")
                 else:
                     eod_close = spot
-                    eod_time = ts.strftime("%H:%M")
 
                 raw_r = (eod_close - spot) / risk if is_call else (spot - eod_close) / risk
                 trade_r = round(raw_r, 2)
                 outcome = f"15:30 Exit ({trade_r:+.2f}R @ {eod_close:.0f})"
                 if trade_r <= -1.0:
                     daily_sl_count += 1
+                    banned_dir[sig] = True
 
             trade_rs.append(trade_r)
             monthly_r[month_key] += trade_r
