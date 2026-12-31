@@ -36,33 +36,34 @@ def check_candle(row):
     low_p = float(row["Low"])
     spot = float(row["Close"])
 
-    ema9, ema36, ema72 = float(row["EMA_9"]), float(row["EMA_36"]), float(row["EMA_72"])
+    ema9, ema20, ema50 = float(row["EMA_9"]), float(row["EMA_20"]), float(row["EMA_50"])
+    ema9_prev, ema20_prev, ema50_prev = (
+        float(row["EMA_9_PREV"]),
+        float(row["EMA_20_PREV"]),
+        float(row["EMA_50_PREV"]),
+    )
     macd_l, macd_s = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"])
     atr = float(row["ATR_14"])
 
-    if pd.isna(ema72) or pd.isna(atr):
+    if pd.isna(ema50_prev) or pd.isna(atr):
         return ""
 
-    # 1. Overextension cap (1.8 ATR from EMA 36)
-    not_overextended = abs(spot - ema36) <= (1.8 * atr)
+    min_slope = 0.04 * atr
+    ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev)
+    ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev)
 
-    # 2. Option A: >= 25% body OR closing in the top/bottom 30% of the bar in trend direction
+    not_overextended = abs(spot - ema20) <= (1.8 * atr)
+
     candle_range = high_p - low_p
     if candle_range <= 0:
         return ""
-    strong_bull_body = (spot > open_p) and (
-        ((spot - open_p) >= (0.25 * candle_range))
-        or ((spot - low_p) >= (0.70 * candle_range))
-    )
-    strong_bear_body = (spot < open_p) and (
-        ((open_p - spot) >= (0.25 * candle_range))
-        or ((high_p - spot) >= (0.70 * candle_range))
-    )
+    strong_bull_body = (spot - open_p) >= (0.40 * candle_range)
+    strong_bear_body = (open_p - spot) >= (0.40 * candle_range)
 
-    # 3. EMA 9/36/72 + MACD Confluence (with 0.15 ATR breakout buffer at EMA 72)
     if (
-        (spot >= ema72 - (0.15 * atr))
-        and (spot > ema9 > ema36)
+        (spot > ema50)
+        and (spot > ema9 > ema20)
+        and ema_rising
         and (macd_l > macd_s)
         and strong_bull_body
         and not_overextended
@@ -70,8 +71,9 @@ def check_candle(row):
         return "CALL"
 
     if (
-        (spot <= ema72 + (0.15 * atr))
-        and (spot < ema9 < ema36)
+        (spot < ema50)
+        and (spot < ema9 < ema20)
+        and ema_falling
         and (macd_l < macd_s)
         and strong_bear_body
         and not_overextended
@@ -87,15 +89,13 @@ def run_check():
         print("Weekend - market closed.")
         return
 
-    # Live Nifty session check: Monday to Friday, 09:45 to 14:25 IST (buffer for 14:20 candle close)
     t = now_ist.time()
-    if not (datetime.time(9, 45) <= t <= datetime.time(14, 25)):
-        print("Outside trading session window (09:45 - 14:25 IST).")
+    if not (datetime.time(9, 40) <= t <= datetime.time(14, 25)):
+        print("Outside trading session window (09:40 - 14:25 IST).")
         return
 
-    # Fetch 20 days of 5m data so EMA 72 is fully warmed up
-    df = yf.download("^NSEI", period="20d", interval="5m", progress=False)
-    if df.empty or len(df) < 80:
+    df = yf.download("^NSEI", period="15d", interval="5m", progress=False)
+    if df.empty or len(df) < 60:
         print("Not enough data fetched.")
         return
 
@@ -104,19 +104,19 @@ def run_check():
 
     df.index = df.index.tz_convert(IST)
 
-    # Filter strictly to regular NSE session hours (09:15 to 15:30 IST)
-    df = df[(df.index.time >= datetime.time(9, 15)) & (df.index.time <= datetime.time(15, 30))]
-
     df["EMA_9"] = ta.ema(df["Close"], length=9)
-    df["EMA_36"] = ta.ema(df["Close"], length=36)
-    df["EMA_72"] = ta.ema(df["Close"], length=72)
+    df["EMA_20"] = ta.ema(df["Close"], length=20)
+    df["EMA_50"] = ta.ema(df["Close"], length=50)
+
+    df["EMA_9_PREV"] = df["EMA_9"].shift(1)
+    df["EMA_20_PREV"] = df["EMA_20"].shift(1)
+    df["EMA_50_PREV"] = df["EMA_50"].shift(1)
 
     macd = ta.macd(df["Close"], fast=12, slow=26, signal=9)
     df["MACD_LINE"] = macd["MACD_12_26_9"]
     df["MACD_SIGNAL"] = macd["MACDs_12_26_9"]
     df["ATR_14"] = ta.atr(df["High"], df["Low"], df["Close"], length=14)
 
-    # Drop only the currently forming incomplete candle (if < 295 seconds old)
     if (now_ist - df.index[-1]).total_seconds() < 295:
         df = df.iloc[:-1]
 
@@ -127,7 +127,8 @@ def run_check():
 
     last_signal_time = {"CALL": None, "PUT": None}
     armed = {"CALL": True, "PUT": True}
-    sl_timestamps = {"CALL": [], "PUT": []}
+    banned_dir = {"CALL": False, "PUT": False}
+    daily_sl_count = 0
     daily_trade_count = 0
     open_trades = []
     triggered_today = None
@@ -138,51 +139,33 @@ def run_check():
         rt = ts.time()
         hi, lo = float(row["High"]), float(row["Low"])
 
-        # 1. Update open trades on current closed candle (SL checked before Target)
         still_open = []
         for tr in open_trades:
             if tr["dir"] == "CALL":
                 if lo <= tr["sl"]:
-                    sl_timestamps["CALL"].append(ts)
+                    daily_sl_count += 1
+                    banned_dir["CALL"] = True
                 elif hi < tr["target"]:
                     still_open.append(tr)
             else:
                 if hi >= tr["sl"]:
-                    sl_timestamps["PUT"].append(ts)
+                    daily_sl_count += 1
+                    banned_dir["PUT"] = True
                 elif lo > tr["target"]:
                     still_open.append(tr)
         open_trades = still_open
 
-        # 2. Re-arm on pullback to EMA 9 (only when no trade is currently open in that direction)
-        if not any(tr["dir"] == "CALL" for tr in open_trades):
-            if lo <= float(row["EMA_9"]):
-                armed["CALL"] = True
+        if lo <= float(row["EMA_9"]):
+            armed["CALL"] = True
+        if hi >= float(row["EMA_9"]):
+            armed["PUT"] = True
 
-        if not any(tr["dir"] == "PUT" for tr in open_trades):
-            if hi >= float(row["EMA_9"]):
-                armed["PUT"] = True
-
-        # 3. Entry window: 09:45 to 14:20 IST, up to 5 trades/day
-        in_session = datetime.time(9, 45) <= rt <= datetime.time(14, 20)
-        if not in_session or daily_trade_count >= 5:
+        in_session = datetime.time(9, 40) <= rt <= datetime.time(14, 20)
+        if not in_session or daily_sl_count >= 2 or daily_trade_count >= 3:
             continue
 
         sig = check_candle(row)
-        if sig != "":
-            # Prevent overlapping trades in the same direction
-            if any(tr["dir"] == sig for tr in open_trades):
-                continue
-
-            # Check armed state and max 2 Stop Losses per direction
-            dir_sls = sl_timestamps[sig]
-            if not armed[sig] or len(dir_sls) >= 2:
-                continue
-
-            # Enforce 30-minute cooldown after a realized Stop Loss in the same direction
-            if dir_sls and (ts - max(dir_sls)).total_seconds() / 60.0 < 30:
-                continue
-
-            # Enforce 15-minute general cooldown between entries in the same direction
+        if sig != "" and armed[sig] and not banned_dir[sig]:
             if last_signal_time[sig] is not None and (ts - last_signal_time[sig]).total_seconds() / 60.0 < 15:
                 continue
 
@@ -201,28 +184,27 @@ def run_check():
 
             open_trades.append({"dir": sig, "sl": sl, "target": target})
 
-            # Trigger alert if signal fired on either of the last 2 closed candles (protects against GitHub cron delay)
             if idx >= len(today_df) - 2:
-                triggered_today = (sig, row, sl, target, r_reward, ts, daily_trade_count, len(sl_timestamps[sig]))
+                triggered_today = (sig, row, sl, target, r_reward, ts)
 
     if triggered_today:
-        direction, c, sl, target, r_reward, candle_ts, trade_num, dir_sl_count = triggered_today
+        direction, c, sl, target, r_reward, candle_ts = triggered_today
         is_call = (direction == "CALL")
         emoji = "🟢" if is_call else "🔴"
 
         spot = float(c["Close"])
-        ema9, ema36, ema72 = float(c["EMA_9"]), float(c["EMA_36"]), float(c["EMA_72"])
+        ema9, ema20, ema50 = float(c["EMA_9"]), float(c["EMA_20"]), float(c["EMA_50"])
         macd_l, macd_s = float(c["MACD_LINE"]), float(c["MACD_SIGNAL"])
         atr = float(c["ATR_14"])
         strike = get_recommended_strike(spot, direction, weekday)
 
         msg = (
             f"{emoji} NIFTY {direction} SIGNAL ({candle_ts.strftime('%H:%M')} IST)\n"
-            f"Trade: #{trade_num}/5 | {direction} SLs: {dir_sl_count}/2\n"
+            f"Trade: #{daily_trade_count}/3 | SLs: {daily_sl_count}/2\n"
             f"Spot: {spot:.2f} | Buy: {strike}\n"
             f"Spot SL: {sl} (-1R) | Target: {target} (+{r_reward}R)\n\n"
-            f"- EMA 72 Level: {ema72:.1f} ({'Above/Near' if is_call else 'Below/Near'} EMA 72)\n"
-            f"- EMA 9/36: {ema9:.1f} {'>' if is_call else '<'} {ema36:.1f}\n"
+            f"- EMA 50 Level: {ema50:.1f} ({'Above' if is_call else 'Below'} EMA 50)\n"
+            f"- EMA 9/20: {ema9:.1f} {'>' if is_call else '<'} {ema20:.1f}\n"
             f"- MACD: {macd_l:.2f} {'>' if is_call else '<'} Signal {macd_s:.2f}\n"
             f"- ATR (14): {atr:.1f} pts"
         )
@@ -230,8 +212,7 @@ def run_check():
     else:
         print(
             f"No new signal at {today_df.index[-1].strftime('%H:%M')} IST. "
-            f"Trades today: {daily_trade_count}/5 | "
-            f"SLs (CALL/PUT): {len(sl_timestamps['CALL'])}/{len(sl_timestamps['PUT'])}"
+            f"Trades today: {daily_trade_count}/3 | SLs: {daily_sl_count}/2"
         )
 
 if __name__ == "__main__":
