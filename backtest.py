@@ -52,22 +52,18 @@ def check_candle(row):
     if pd.isna(ema50_prev) or pd.isna(atr):
         return ""
 
-    # 1. Zero-lag EMA 9/20 velocity (EMA 50 position checked below without lagging slope requirement)
     min_slope = 0.04 * atr
     ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev)
     ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev)
 
-    # 2. Overextension cap (1.8 ATR)
     not_overextended = abs(spot - ema20) <= (1.8 * atr)
 
-    # 3. Solid trigger candle body (>= 40% of candle range)
     candle_range = high_p - low_p
     if candle_range <= 0:
         return ""
     strong_bull_body = (spot - open_p) >= (0.40 * candle_range)
     strong_bear_body = (open_p - spot) >= (0.40 * candle_range)
 
-    # 4. Full Chart-Verified Confluence
     if (
         (spot > ema50)
         and (spot > ema9 > ema20)
@@ -139,15 +135,14 @@ def run_60day_backtest():
             daily_sl_count = 0
             daily_trade_count = 0
 
-        # Re-arm on pullback to EMA 9 (exact match to live bot.py)
         if float(row["Low"]) <= float(row["EMA_9"]):
             armed["CALL"] = True
         if float(row["High"]) >= float(row["EMA_9"]):
             armed["PUT"] = True
 
-        # Continuous window: 09:40 to 14:20 IST across all weekdays, max 2 SLs & max 3 trades/day
+        # Entry window: 09:40 to 14:20 IST, max 3 SLs & max 5 trades/day
         in_session = datetime.time(9, 40) <= t <= datetime.time(14, 20)
-        if not in_session or daily_sl_count >= 2 or daily_trade_count >= 3:
+        if not in_session or daily_sl_count >= 3 or daily_trade_count >= 5:
             continue
 
         sig = check_candle(row)
