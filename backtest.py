@@ -59,11 +59,14 @@ def check_candle(row):
     ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema36 > ema36_prev)
     ema_falling = ((ema9_prev - ema9) > min_slope) and (ema36 < ema36_prev)
 
+    # Anti-chop filters: avoid tangled EMAs and overextended entries
+    ema_spread_ok = abs(ema9 - ema50) >= (0.5 * atr)
     not_overextended = abs(spot - ema36) <= (1.8 * atr)
 
     candle_range = high_p - low_p
-    if candle_range <= 0:
+    if candle_range < (0.8 * atr):
         return ""
+
     strong_bull_body = (spot - open_p) >= (0.40 * candle_range)
     strong_bear_body = (open_p - spot) >= (0.40 * candle_range)
 
@@ -71,7 +74,9 @@ def check_candle(row):
         (spot > ema50)
         and (spot > ema9 > ema36)
         and ema_rising
+        and ema_spread_ok
         and (macd_l > macd_s)
+        and (macd_l > 0)
         and strong_bull_body
         and not_overextended
     ):
@@ -81,7 +86,9 @@ def check_candle(row):
         (spot < ema50)
         and (spot < ema9 < ema36)
         and ema_falling
+        and ema_spread_ok
         and (macd_l < macd_s)
+        and (macd_l < 0)
         and strong_bear_body
         and not_overextended
     ):
@@ -118,6 +125,7 @@ def run_60day_backtest():
     monthly_r = {}
     last_signal_time = {"CALL": None, "PUT": None}
     armed = {"CALL": True, "PUT": True}
+    banned_dir = {"CALL": False, "PUT": False}
     current_day = None
     daily_sl_count = 0
     daily_trade_count = 0
@@ -135,6 +143,7 @@ def run_60day_backtest():
         if ts.date() != current_day:
             current_day = ts.date()
             armed = {"CALL": True, "PUT": True}
+            banned_dir = {"CALL": False, "PUT": False}
             daily_sl_count = 0
             daily_trade_count = 0
             active_trade_until = None
@@ -155,7 +164,7 @@ def run_60day_backtest():
 
         sig = check_candle(row)
 
-        if sig != "" and armed[sig]:
+        if sig != "" and armed[sig] and not banned_dir[sig]:
             if last_signal_time[sig] is not None:
                 if (ts - last_signal_time[sig]).total_seconds() / 60.0 < 15:
                     continue
@@ -217,6 +226,7 @@ def run_60day_backtest():
             monthly_r[month_key] += trade_r
             if hit_sl:
                 daily_sl_count += 1
+                banned_dir[sig] = True
 
             strike = get_recommended_strike(spot, sig, weekday)
             line = (
