@@ -10,6 +10,7 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 IST = pytz.timezone("Asia/Kolkata")
 
+
 def send_telegram_alert(message):
     print("\n--- TELEGRAM BACKTEST REPORT ---\n" + message)
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -20,6 +21,7 @@ def send_telegram_alert(message):
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message[:3800]}
     res = requests.post(url, json=payload, timeout=10)
     print("Telegram response:", res.status_code, res.text)
+
 
 def get_recommended_strike(spot_price, direction, weekday):
     atm_strike = round(spot_price / 50) * 50
@@ -33,6 +35,7 @@ def get_recommended_strike(spot_price, direction, weekday):
     strike = atm_strike - step if direction == "CALL" else atm_strike + step
     opt_type = "CE" if direction == "CALL" else "PE"
     return f"{strike} {opt_type} ({tag})"
+
 
 def check_candle(row):
     open_p = float(row["Open"])
@@ -86,6 +89,7 @@ def check_candle(row):
 
     return ""
 
+
 def run_60day_backtest():
     df = yf.download("^NSEI", period="60d", interval="5m", progress=False)
     if df.empty:
@@ -112,46 +116,96 @@ def run_60day_backtest():
 
     results = []
     monthly_r = {}
-    last_signal_time = {"CALL": None, "PUT": None}
+    cooldown_until = {"CALL": None, "PUT": None}
     armed = {"CALL": True, "PUT": True}
-    banned_dir = {"CALL": False, "PUT": False}
     current_day = None
     daily_sl_count = 0
     daily_trade_count = 0
     net_r = 0.0
+    active_trade = None  # Blocks overlapping trades
 
     for i in range(1, len(df)):
         row = df.iloc[i]
+        prev_row = df.iloc[i - 1]
         ts = df.index[i]
         t = ts.time()
         weekday = ts.weekday()
         month_key = ts.strftime("%b %Y")
         monthly_r.setdefault(month_key, 0.0)
 
+        # Reset daily states
         if ts.date() != current_day:
             current_day = ts.date()
             armed = {"CALL": True, "PUT": True}
-            banned_dir = {"CALL": False, "PUT": False}
+            cooldown_until = {"CALL": None, "PUT": None}
             daily_sl_count = 0
             daily_trade_count = 0
+            active_trade = None
 
-        if float(row["Low"]) <= float(row["EMA_9"]):
-            armed["CALL"] = True
-        if float(row["High"]) >= float(row["EMA_9"]):
-            armed["PUT"] = True
+        # 1. Manage open trade first (SL, Target, or 15:15 Square-Off)
+        if active_trade is not None:
+            hi, lo, close_p = float(row["High"]), float(row["Low"]), float(row["Close"])
+            is_call = active_trade["dir"] == "CALL"
+            sl = active_trade["sl"]
+            target = active_trade["target"]
+            r_reward = active_trade["r_reward"]
+            risk_pts = active_trade["risk_pts"]
+            entry_spot = active_trade["entry_spot"]
 
+            closed_outcome = None
+            r_change = 0.0
+
+            if is_call and lo <= sl:
+                closed_outcome = "SL Hit (-1.0R)"
+                r_change = -1.0
+            elif not is_call and hi >= sl:
+                closed_outcome = "SL Hit (-1.0R)"
+                r_change = -1.0
+            elif is_call and hi >= target:
+                closed_outcome = f"Target Hit (+{r_reward:.1f}R)"
+                r_change = r_reward
+            elif not is_call and lo <= target:
+                closed_outcome = f"Target Hit (+{r_reward:.1f}R)"
+                r_change = r_reward
+            elif t >= datetime.time(15, 15):
+                pnl_pts = (close_p - entry_spot) if is_call else (entry_spot - close_p)
+                r_change = round(pnl_pts / risk_pts, 2) if risk_pts > 0 else 0.0
+                closed_outcome = f"15:15 Close ({r_change:+.2f}R)"
+
+            if closed_outcome is not None:
+                net_r += r_change
+                monthly_r[month_key] += r_change
+                if "SL Hit" in closed_outcome:
+                    daily_sl_count += 1
+                    cooldown_until[active_trade["dir"]] = ts + datetime.timedelta(minutes=30)
+
+                line = (
+                    f"- {active_trade['entry_ts'].strftime('%b %d %H:%M')} {active_trade['dir']} | "
+                    f"{entry_spot:.0f} (SL:{sl:.0f} TP:{target:.0f}) | "
+                    f"{active_trade['strike']} -> {closed_outcome}"
+                )
+                print(line)
+                results.append(line)
+                active_trade = None
+
+        # 2. Re-arm using the PREVIOUS completed candle (prevents same-bar re-arm + entry)
+        if not pd.isna(prev_row["EMA_9"]):
+            if float(prev_row["Low"]) <= float(prev_row["EMA_9"]):
+                armed["CALL"] = True
+            if float(prev_row["High"]) >= float(prev_row["EMA_9"]):
+                armed["PUT"] = True
+
+        # 3. Skip new entries if a trade is already open or outside session limits
         in_session = datetime.time(9, 40) <= t <= datetime.time(14, 20)
-        if not in_session or daily_sl_count >= 2 or daily_trade_count >= 3:
+        if active_trade is not None or not in_session or daily_sl_count >= 2 or daily_trade_count >= 3:
             continue
 
         sig = check_candle(row)
 
-        if sig != "" and armed[sig] and not banned_dir[sig]:
-            if last_signal_time[sig] is not None:
-                if (ts - last_signal_time[sig]).total_seconds() / 60.0 < 15:
-                    continue
+        if sig != "" and armed[sig]:
+            if cooldown_until[sig] is not None and ts < cooldown_until[sig]:
+                continue
 
-            last_signal_time[sig] = ts
             armed[sig] = False
             daily_trade_count += 1
             is_call = (sig == "CALL")
@@ -161,50 +215,26 @@ def run_60day_backtest():
             is_morning = t < datetime.time(12, 0)
             target_mult = 3.0 if is_morning else 2.25
             r_reward = 2.0 if is_morning else 1.5
+            risk_pts = 1.5 * atr
 
-            sl = round(spot - (1.5 * atr), 2) if is_call else round(spot + (1.5 * atr), 2)
+            sl = round(spot - risk_pts, 2) if is_call else round(spot + risk_pts, 2)
             target = round(spot + (target_mult * atr), 2) if is_call else round(spot - (target_mult * atr), 2)
             strike = get_recommended_strike(spot, sig, weekday)
 
-            same_day_rest = df.iloc[i + 1:]
-            same_day_rest = same_day_rest[same_day_rest.index.date == ts.date()]
-            outcome = "Open at Close"
-            for _, future_row in same_day_rest.iterrows():
-                hi, lo = float(future_row["High"]), float(future_row["Low"])
-                if is_call:
-                    if lo <= sl:
-                        outcome = "SL Hit (-1R)"
-                        net_r -= 1.0
-                        monthly_r[month_key] -= 1.0
-                        daily_sl_count += 1
-                        banned_dir[sig] = True
-                        break
-                    if hi >= target:
-                        outcome = f"Target Hit (+{r_reward}R)"
-                        net_r += r_reward
-                        monthly_r[month_key] += r_reward
-                        break
-                else:
-                    if hi >= sl:
-                        outcome = "SL Hit (-1R)"
-                        net_r -= 1.0
-                        monthly_r[month_key] -= 1.0
-                        daily_sl_count += 1
-                        banned_dir[sig] = True
-                        break
-                    if lo <= target:
-                        outcome = f"Target Hit (+{r_reward}R)"
-                        net_r += r_reward
-                        monthly_r[month_key] += r_reward
-                        break
-
-            line = f"- {ts.strftime('%b %d %H:%M')} {sig} | {spot:.0f} (SL:{sl:.0f} TP:{target:.0f}) | {strike} -> {outcome}"
-            print(line)
-            results.append(line)
+            active_trade = {
+                "dir": sig,
+                "entry_ts": ts,
+                "entry_spot": spot,
+                "sl": sl,
+                "target": target,
+                "risk_pts": risk_pts,
+                "r_reward": r_reward,
+                "strike": strike,
+            }
 
     if results:
-        wins = sum(1 for r in results if "Target Hit" in r)
-        losses = sum(1 for r in results if "SL Hit" in r)
+        wins = sum(1 for r in results if ("Target Hit" in r or ("15:15 Close (+" in r and "+0.00R" not in r)))
+        losses = sum(1 for r in results if ("SL Hit" in r or "15:15 Close (-" in r))
         closed = wins + losses
         win_rate = round((wins / closed) * 100, 1) if closed > 0 else 0
         month_summary = " | ".join([f"{m}: {r:+.1f}R" for m, r in monthly_r.items()])
@@ -220,6 +250,7 @@ def run_60day_backtest():
         report = "60-Day Live-Synced EMA+MACD: 0 signals found."
 
     send_telegram_alert(report)
+
 
 if __name__ == "__main__":
     run_60day_backtest()
