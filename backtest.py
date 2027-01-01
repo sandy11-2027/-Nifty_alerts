@@ -56,6 +56,11 @@ def check_candle(row):
     ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev)
     ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev)
 
+    # Allow wider stretch (2.5x ATR) on fresh EMA_50 breakouts; keep strict 1.8x ATR otherwise
+    fresh_50_cross = (open_p <= ema50 < spot) or (open_p >= ema50 > spot)
+    max_stretch = 2.5 if fresh_50_cross else 1.8
+    not_overextended = abs(spot - ema20) <= (max_stretch * atr)
+
     candle_range = high_p - low_p
     if candle_range <= 0:
         return ""
@@ -68,6 +73,7 @@ def check_candle(row):
         and ema_rising
         and (macd_l > macd_s)
         and strong_bull_body
+        and not_overextended
     ):
         return "CALL"
 
@@ -77,6 +83,7 @@ def check_candle(row):
         and ema_falling
         and (macd_l < macd_s)
         and strong_bear_body
+        and not_overextended
     ):
         return "PUT"
 
@@ -113,6 +120,7 @@ def run_60day_backtest():
     dir_sl_count = {"CALL": 0, "PUT": 0}
     current_day = None
     daily_trade_count = 0
+    total_daily_sl = 0
     net_r = 0.0
     active_trade = None  # Blocks overlapping trades
 
@@ -131,6 +139,7 @@ def run_60day_backtest():
             cooldown_until = {"CALL": None, "PUT": None}
             dir_sl_count = {"CALL": 0, "PUT": 0}
             daily_trade_count = 0
+            total_daily_sl = 0
             active_trade = None
 
         # 1. Manage open trade first (SL, Target, or 15:15 Square-Off)
@@ -169,6 +178,7 @@ def run_60day_backtest():
                 monthly_r[month_key] += r_change
                 if "SL Hit" in closed_outcome:
                     dir_sl_count[trade_dir] += 1
+                    total_daily_sl += 1
                     cooldown_until[trade_dir] = ts + datetime.timedelta(minutes=30)
 
                 line = (
@@ -187,9 +197,14 @@ def run_60day_backtest():
             if float(row["High"]) >= float(row["EMA_9"]):
                 armed["PUT"] = True
 
-        # 3. Skip new entries if a trade is already open or daily trade cap (5) reached
+        # 3. Skip new entries if trade open, daily trade cap (5), or total daily SL cap (3) reached
         in_session = datetime.time(9, 40) <= t <= datetime.time(14, 20)
-        if active_trade is not None or not in_session or daily_trade_count >= 5:
+        if (
+            active_trade is not None
+            or not in_session
+            or daily_trade_count >= 5
+            or total_daily_sl >= 3
+        ):
             continue
 
         sig = check_candle(row)
