@@ -59,14 +59,11 @@ def check_candle(row):
     ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema36 > ema36_prev)
     ema_falling = ((ema9_prev - ema9) > min_slope) and (ema36 < ema36_prev)
 
-    # Anti-chop filters: avoid tangled EMAs and overextended entries
-    ema_spread_ok = abs(ema9 - ema50) >= (0.5 * atr)
     not_overextended = abs(spot - ema36) <= (1.8 * atr)
 
     candle_range = high_p - low_p
-    if candle_range < (0.8 * atr):
+    if candle_range <= 0:
         return ""
-
     strong_bull_body = (spot - open_p) >= (0.40 * candle_range)
     strong_bear_body = (open_p - spot) >= (0.40 * candle_range)
 
@@ -74,9 +71,7 @@ def check_candle(row):
         (spot > ema50)
         and (spot > ema9 > ema36)
         and ema_rising
-        and ema_spread_ok
         and (macd_l > macd_s)
-        and (macd_l > 0)
         and strong_bull_body
         and not_overextended
     ):
@@ -86,9 +81,7 @@ def check_candle(row):
         (spot < ema50)
         and (spot < ema9 < ema36)
         and ema_falling
-        and ema_spread_ok
         and (macd_l < macd_s)
-        and (macd_l < 0)
         and strong_bear_body
         and not_overextended
     ):
@@ -125,9 +118,11 @@ def run_60day_backtest():
     monthly_r = {}
     last_signal_time = {"CALL": None, "PUT": None}
     armed = {"CALL": True, "PUT": True}
-    banned_dir = {"CALL": False, "PUT": False}
     current_day = None
-    daily_sl_count = 0
+
+    # Option 1: Track SLs per direction
+    morning_sl_count = {"CALL": 0, "PUT": 0}
+    afternoon_sl_count = {"CALL": 0, "PUT": 0}
     daily_trade_count = 0
     active_trade_until = None
     net_r = 0.0
@@ -143,8 +138,8 @@ def run_60day_backtest():
         if ts.date() != current_day:
             current_day = ts.date()
             armed = {"CALL": True, "PUT": True}
-            banned_dir = {"CALL": False, "PUT": False}
-            daily_sl_count = 0
+            morning_sl_count = {"CALL": 0, "PUT": 0}
+            afternoon_sl_count = {"CALL": 0, "PUT": 0}
             daily_trade_count = 0
             active_trade_until = None
 
@@ -159,12 +154,29 @@ def run_60day_backtest():
             continue
 
         in_session = datetime.time(9, 40) <= t <= datetime.time(14, 20)
-        if not in_session or daily_sl_count >= 2 or daily_trade_count >= 3:
+        if not in_session:
             continue
 
         sig = check_candle(row)
 
-        if sig != "" and armed[sig] and not banned_dir[sig]:
+        if sig != "" and armed[sig]:
+            opp_sig = "PUT" if sig == "CALL" else "CALL"
+            is_afternoon_session = t >= datetime.time(12, 30)
+
+            # Option 2 & 3: Session-based SL cap (2 in morning, reset to max 1 in afternoon per direction)
+            if not is_afternoon_session:
+                if morning_sl_count[sig] >= 2:
+                    continue
+            else:
+                if afternoon_sl_count[sig] >= 1:
+                    continue
+
+            # Option 2: Grant +1 bonus trade slot if opposite direction took 2 morning SLs (Reversal Slot)
+            has_reversal_bonus = is_afternoon_session and (morning_sl_count[opp_sig] >= 2)
+            max_trades = 4 if has_reversal_bonus else 3
+            if daily_trade_count >= max_trades:
+                continue
+
             if last_signal_time[sig] is not None:
                 if (ts - last_signal_time[sig]).total_seconds() / 60.0 < 15:
                     continue
@@ -224,9 +236,12 @@ def run_60day_backtest():
             active_trade_until = exit_ts
             net_r += trade_r
             monthly_r[month_key] += trade_r
+
             if hit_sl:
-                daily_sl_count += 1
-                banned_dir[sig] = True
+                if not is_afternoon_session:
+                    morning_sl_count[sig] += 1
+                else:
+                    afternoon_sl_count[sig] += 1
 
             strike = get_recommended_strike(spot, sig, weekday)
             line = (
