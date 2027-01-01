@@ -56,10 +56,10 @@ def check_candle(row):
     ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev)
     ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev)
 
-    # Allow wider stretch (2.5x ATR) on fresh EMA_50 breakouts; keep strict 1.8x ATR otherwise
-    fresh_50_cross = (open_p <= ema50 < spot) or (open_p >= ema50 > spot)
-    max_stretch = 2.5 if fresh_50_cross else 1.8
-    not_overextended = abs(spot - ema20) <= (max_stretch * atr)
+    # Near EMA_50 breakout zone (within 1.5x ATR of EMA_50) -> allow breakout even if EMA_20 lags
+    # Once extended beyond 1.5x ATR from EMA_50 -> enforce strict 1.8x ATR from EMA_20 to stop chasing
+    near_50ema = abs(spot - ema50) <= (1.5 * atr)
+    not_overextended = near_50ema or (abs(spot - ema20) <= (1.8 * atr))
 
     candle_range = high_p - low_p
     if candle_range <= 0:
