@@ -56,8 +56,6 @@ def check_candle(row):
     ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev)
     ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev)
 
-    not_overextended = abs(spot - ema20) <= (1.8 * atr)
-
     candle_range = high_p - low_p
     if candle_range <= 0:
         return ""
@@ -70,7 +68,6 @@ def check_candle(row):
         and ema_rising
         and (macd_l > macd_s)
         and strong_bull_body
-        and not_overextended
     ):
         return "CALL"
 
@@ -80,7 +77,6 @@ def check_candle(row):
         and ema_falling
         and (macd_l < macd_s)
         and strong_bear_body
-        and not_overextended
     ):
         return "PUT"
 
