@@ -114,8 +114,8 @@ def run_60day_backtest():
     monthly_r = {}
     cooldown_until = {"CALL": None, "PUT": None}
     armed = {"CALL": True, "PUT": True}
+    dir_sl_count = {"CALL": 0, "PUT": 0}
     current_day = None
-    daily_sl_count = 0
     daily_trade_count = 0
     net_r = 0.0
     active_trade = None  # Blocks overlapping trades
@@ -133,14 +133,15 @@ def run_60day_backtest():
             current_day = ts.date()
             armed = {"CALL": True, "PUT": True}
             cooldown_until = {"CALL": None, "PUT": None}
-            daily_sl_count = 0
+            dir_sl_count = {"CALL": 0, "PUT": 0}
             daily_trade_count = 0
             active_trade = None
 
         # 1. Manage open trade first (SL, Target, or 15:15 Square-Off)
         if active_trade is not None:
             hi, lo, close_p = float(row["High"]), float(row["Low"]), float(row["Close"])
-            is_call = active_trade["dir"] == "CALL"
+            trade_dir = active_trade["dir"]
+            is_call = trade_dir == "CALL"
             sl = active_trade["sl"]
             target = active_trade["target"]
             r_reward = active_trade["r_reward"]
@@ -171,11 +172,11 @@ def run_60day_backtest():
                 net_r += r_change
                 monthly_r[month_key] += r_change
                 if "SL Hit" in closed_outcome:
-                    daily_sl_count += 1
-                    cooldown_until[active_trade["dir"]] = ts + datetime.timedelta(minutes=30)
+                    dir_sl_count[trade_dir] += 1
+                    cooldown_until[trade_dir] = ts + datetime.timedelta(minutes=30)
 
                 line = (
-                    f"- {active_trade['entry_ts'].strftime('%b %d %H:%M')} {active_trade['dir']} | "
+                    f"- {active_trade['entry_ts'].strftime('%b %d %H:%M')} {trade_dir} | "
                     f"{entry_spot:.0f} (SL:{sl:.0f} TP:{target:.0f}) | "
                     f"{active_trade['strike']} -> {closed_outcome}"
                 )
@@ -183,21 +184,24 @@ def run_60day_backtest():
                 results.append(line)
                 active_trade = None
 
-        # 2. Re-arm on CURRENT candle (restores immediate EMA_9 bounce entries)
+        # 2. Re-arm on CURRENT candle
         if not pd.isna(row["EMA_9"]):
             if float(row["Low"]) <= float(row["EMA_9"]):
                 armed["CALL"] = True
             if float(row["High"]) >= float(row["EMA_9"]):
                 armed["PUT"] = True
 
-        # 3. Skip new entries if a trade is already open or outside session limits
+        # 3. Skip new entries if a trade is already open or daily trade cap (5) reached
         in_session = datetime.time(9, 40) <= t <= datetime.time(14, 20)
-        if active_trade is not None or not in_session or daily_sl_count >= 2 or daily_trade_count >= 3:
+        if active_trade is not None or not in_session or daily_trade_count >= 5:
             continue
 
         sig = check_candle(row)
 
         if sig != "" and armed[sig]:
+            # Ban ONLY this direction if it already failed twice today; opposite direction stays open
+            if dir_sl_count[sig] >= 2:
+                continue
             if cooldown_until[sig] is not None and ts < cooldown_until[sig]:
                 continue
 
