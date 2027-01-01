@@ -35,59 +35,51 @@ def get_recommended_strike(spot_price, direction, weekday):
     return f"{strike} {opt_type} ({tag})"
 
 def check_candle(row):
-    open_p = float(row["Open"])
-    high_p = float(row["High"])
-    low_p = float(row["Low"])
     spot = float(row["Close"])
-
     ema9, ema20, ema50 = float(row["EMA_9"]), float(row["EMA_20"]), float(row["EMA_50"])
-    ema9_prev, ema20_prev, ema50_prev = (
-        float(row["EMA_9_PREV"]),
-        float(row["EMA_20_PREV"]),
-        float(row["EMA_50_PREV"]),
-    )
+    ema9_p1, ema20_p1 = float(row["EMA_9_P1"]), float(row["EMA_20_P1"])
+    ema9_p2, ema20_p2 = float(row["EMA_9_P2"]), float(row["EMA_20_P2"])
+
     macd_l, macd_s = float(row["MACD_LINE"]), float(row["MACD_SIGNAL"])
+    macd_l_p1, macd_s_p1 = float(row["MACD_L_P1"]), float(row["MACD_S_P1"])
+    macd_l_p2, macd_s_p2 = float(row["MACD_L_P2"]), float(row["MACD_S_P2"])
     atr = float(row["ATR_14"])
 
-    if pd.isna(ema50_prev) or pd.isna(atr):
+    if pd.isna(ema20_p2) or pd.isna(macd_s_p2) or pd.isna(atr):
         return ""
 
-    # 1. Clean EMA trend alignment & slope (eliminates flat 50-EMA chop like Dec 28)
-    min_slope = 0.04 * atr
-    ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev)
-    ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev)
+    # Bullish crossovers on current candle (P1 -> Current) OR previous candle (P2 -> P1)
+    ema_bull_cross_curr = (ema9_p1 <= ema20_p1) and (ema9 > ema20)
+    ema_bull_cross_prev = (ema9_p2 <= ema20_p2) and (ema9_p1 > ema20_p1)
 
-    # 2. MACD momentum spread filter (avoids flat crossover fakeouts)
-    macd_bull = (macd_l > macd_s) and ((macd_l - macd_s) >= (0.08 * atr))
-    macd_bear = (macd_l < macd_s) and ((macd_s - macd_l) >= (0.08 * atr))
+    macd_bull_cross_curr = (macd_l_p1 <= macd_s_p1) and (macd_l > macd_s)
+    macd_bull_cross_prev = (macd_l_p2 <= macd_s_p2) and (macd_l_p1 > macd_s_p1)
 
-    # 3. Anti-chasing guard (allows up to 2.2x ATR from EMA_20 for strong breakouts, blocks extreme spikes)
-    not_overextended = abs(spot - ema20) <= (2.2 * atr)
+    bull_trigger = (
+        ema_bull_cross_curr
+        or ema_bull_cross_prev
+        or macd_bull_cross_curr
+        or macd_bull_cross_prev
+    )
 
-    candle_range = high_p - low_p
-    if candle_range <= 0:
-        return ""
-    strong_bull_body = (spot - open_p) >= (0.40 * candle_range)
-    strong_bear_body = (open_p - spot) >= (0.40 * candle_range)
-
-    # Full ribbon alignment: spot > EMA_9 > EMA_20 > EMA_50
-    if (
-        (spot > ema9 > ema20 > ema50)
-        and ema_rising
-        and macd_bull
-        and strong_bull_body
-        and not_overextended
-    ):
+    if (ema9 > ema20) and (spot > ema50) and (macd_l > macd_s) and bull_trigger:
         return "CALL"
 
-    # Full ribbon alignment: spot < EMA_9 < EMA_20 < EMA_50
-    if (
-        (spot < ema9 < ema20 < ema50)
-        and ema_falling
-        and macd_bear
-        and strong_bear_body
-        and not_overextended
-    ):
+    # Bearish crossovers on current candle (P1 -> Current) OR previous candle (P2 -> P1)
+    ema_bear_cross_curr = (ema9_p1 >= ema20_p1) and (ema9 < ema20)
+    ema_bear_cross_prev = (ema9_p2 >= ema20_p2) and (ema9_p1 < ema20_p1)
+
+    macd_bear_cross_curr = (macd_l_p1 >= macd_s_p1) and (macd_l < macd_s)
+    macd_bear_cross_prev = (macd_l_p2 >= macd_s_p2) and (macd_l_p1 < macd_s_p1)
+
+    bear_trigger = (
+        ema_bear_cross_curr
+        or ema_bear_cross_prev
+        or macd_bear_cross_curr
+        or macd_bear_cross_prev
+    )
+
+    if (ema9 < ema20) and (spot < ema50) and (macd_l < macd_s) and bear_trigger:
         return "PUT"
 
     return ""
@@ -107,25 +99,32 @@ def run_60day_backtest():
     df["EMA_20"] = ta.ema(df["Close"], length=20)
     df["EMA_50"] = ta.ema(df["Close"], length=50)
 
-    df["EMA_9_PREV"] = df["EMA_9"].shift(1)
-    df["EMA_20_PREV"] = df["EMA_20"].shift(1)
-    df["EMA_50_PREV"] = df["EMA_50"].shift(1)
+    # Shifted values to detect crossovers on current or previous candle
+    df["EMA_9_P1"] = df["EMA_9"].shift(1)
+    df["EMA_20_P1"] = df["EMA_20"].shift(1)
+    df["EMA_9_P2"] = df["EMA_9"].shift(2)
+    df["EMA_20_P2"] = df["EMA_20"].shift(2)
 
     macd = ta.macd(df["Close"], fast=12, slow=26, signal=9)
     df["MACD_LINE"] = macd["MACD_12_26_9"]
     df["MACD_SIGNAL"] = macd["MACDs_12_26_9"]
+
+    df["MACD_L_P1"] = df["MACD_LINE"].shift(1)
+    df["MACD_S_P1"] = df["MACD_SIGNAL"].shift(1)
+    df["MACD_L_P2"] = df["MACD_LINE"].shift(2)
+    df["MACD_S_P2"] = df["MACD_SIGNAL"].shift(2)
+
     df["ATR_14"] = ta.atr(df["High"], df["Low"], df["Close"], length=14)
 
     results = []
     monthly_r = {}
     cooldown_until = {"CALL": None, "PUT": None}
-    armed = {"CALL": True, "PUT": True}
     current_day = None
     daily_trade_count = 0
     net_r = 0.0
-    active_trade = None  # Blocks overlapping trades
+    active_trade = None
 
-    for i in range(1, len(df)):
+    for i in range(2, len(df)):
         row = df.iloc[i]
         ts = df.index[i]
         t = ts.time()
@@ -133,15 +132,13 @@ def run_60day_backtest():
         month_key = ts.strftime("%b %Y")
         monthly_r.setdefault(month_key, 0.0)
 
-        # Reset daily states
         if ts.date() != current_day:
             current_day = ts.date()
-            armed = {"CALL": True, "PUT": True}
             cooldown_until = {"CALL": None, "PUT": None}
             daily_trade_count = 0
             active_trade = None
 
-        # 1. Manage open trade first (SL, Target, or 15:15 Square-Off)
+        # 1. Manage active trade (SL, Target, or 15:15 Square-Off)
         if active_trade is not None:
             hi, lo, close_p = float(row["High"]), float(row["Low"]), float(row["Close"])
             trade_dir = active_trade["dir"]
@@ -176,7 +173,7 @@ def run_60day_backtest():
                 net_r += r_change
                 monthly_r[month_key] += r_change
                 if "SL Hit" in closed_outcome:
-                    cooldown_until[trade_dir] = ts + datetime.timedelta(minutes=30)
+                    cooldown_until[trade_dir] = ts + datetime.timedelta(minutes=15)
 
                 line = (
                     f"- {active_trade['entry_ts'].strftime('%b %d %H:%M')} {trade_dir} | "
@@ -187,25 +184,17 @@ def run_60day_backtest():
                 results.append(line)
                 active_trade = None
 
-        # 2. Re-arm on EMA_9 pullback OR EMA_20 trend reset
-        if not pd.isna(row["EMA_9"]) and not pd.isna(row["EMA_20"]):
-            if float(row["Low"]) <= float(row["EMA_9"]) or float(row["Close"]) < float(row["EMA_20"]):
-                armed["CALL"] = True
-            if float(row["High"]) >= float(row["EMA_9"]) or float(row["Close"]) > float(row["EMA_20"]):
-                armed["PUT"] = True
-
-        # 3. Skip new entries only if a trade is already open or daily trade cap (5) reached
+        # 2. Entry check (max 5 trades/day, no overlapping trades)
         in_session = datetime.time(9, 40) <= t <= datetime.time(14, 20)
         if active_trade is not None or not in_session or daily_trade_count >= 5:
             continue
 
         sig = check_candle(row)
 
-        if sig != "" and armed[sig]:
+        if sig != "":
             if cooldown_until[sig] is not None and ts < cooldown_until[sig]:
                 continue
 
-            armed[sig] = False
             daily_trade_count += 1
             is_call = (sig == "CALL")
 
@@ -238,7 +227,7 @@ def run_60day_backtest():
         win_rate = round((wins / closed) * 100, 1) if closed > 0 else 0
         month_summary = " | ".join([f"{m}: {r:+.1f}R" for m, r in monthly_r.items()])
         header = (
-            f"60-Day Live-Synced EMA+MACD ({len(results)} Signals)\n"
+            f"60-Day Simple Crossover EMA+MACD ({len(results)} Signals)\n"
             f"Wins: {wins} | Losses: {losses} | Win Rate: {win_rate}%\n"
             f"Net R-Multiple: {net_r:+.1f}R\n"
             f"By Month: {month_summary}\n\n"
@@ -246,7 +235,7 @@ def run_60day_backtest():
         )
         report = header + "\n".join(results[-20:])
     else:
-        report = "60-Day Live-Synced EMA+MACD: 0 signals found."
+        report = "60-Day Simple Crossover EMA+MACD: 0 signals found."
 
     send_telegram_alert(report)
 
