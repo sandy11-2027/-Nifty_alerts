@@ -52,14 +52,17 @@ def check_candle(row):
     if pd.isna(ema50_prev) or pd.isna(atr):
         return ""
 
+    # 1. Clean EMA trend alignment & slope (eliminates flat 50-EMA chop like Dec 28)
     min_slope = 0.04 * atr
     ema_rising = ((ema9 - ema9_prev) > min_slope) and (ema20 > ema20_prev)
     ema_falling = ((ema9_prev - ema9) > min_slope) and (ema20 < ema20_prev)
 
-    # Near EMA_50 breakout zone (within 1.5x ATR of EMA_50) -> allow breakout even if EMA_20 lags
-    # Once extended beyond 1.5x ATR from EMA_50 -> enforce strict 1.8x ATR from EMA_20 to stop chasing
-    near_50ema = abs(spot - ema50) <= (1.5 * atr)
-    not_overextended = near_50ema or (abs(spot - ema20) <= (1.8 * atr))
+    # 2. MACD momentum spread filter (avoids flat crossover fakeouts)
+    macd_bull = (macd_l > macd_s) and ((macd_l - macd_s) >= (0.08 * atr))
+    macd_bear = (macd_l < macd_s) and ((macd_s - macd_l) >= (0.08 * atr))
+
+    # 3. Anti-chasing guard (allows up to 2.2x ATR from EMA_20 for strong breakouts, blocks extreme spikes)
+    not_overextended = abs(spot - ema20) <= (2.2 * atr)
 
     candle_range = high_p - low_p
     if candle_range <= 0:
@@ -67,21 +70,21 @@ def check_candle(row):
     strong_bull_body = (spot - open_p) >= (0.40 * candle_range)
     strong_bear_body = (open_p - spot) >= (0.40 * candle_range)
 
+    # Full ribbon alignment: spot > EMA_9 > EMA_20 > EMA_50
     if (
-        (spot > ema50)
-        and (spot > ema9 > ema20)
+        (spot > ema9 > ema20 > ema50)
         and ema_rising
-        and (macd_l > macd_s)
+        and macd_bull
         and strong_bull_body
         and not_overextended
     ):
         return "CALL"
 
+    # Full ribbon alignment: spot < EMA_9 < EMA_20 < EMA_50
     if (
-        (spot < ema50)
-        and (spot < ema9 < ema20)
+        (spot < ema9 < ema20 < ema50)
         and ema_falling
-        and (macd_l < macd_s)
+        and macd_bear
         and strong_bear_body
         and not_overextended
     ):
@@ -120,7 +123,7 @@ def run_60day_backtest():
     current_day = None
     daily_trade_count = 0
     net_r = 0.0
-    active_trade = None  # Blocks overlapping trades only
+    active_trade = None  # Blocks overlapping trades
 
     for i in range(1, len(df)):
         row = df.iloc[i]
@@ -184,11 +187,11 @@ def run_60day_backtest():
                 results.append(line)
                 active_trade = None
 
-        # 2. Re-arm on CURRENT candle
-        if not pd.isna(row["EMA_9"]):
-            if float(row["Low"]) <= float(row["EMA_9"]):
+        # 2. Re-arm on EMA_9 pullback OR EMA_20 trend reset
+        if not pd.isna(row["EMA_9"]) and not pd.isna(row["EMA_20"]):
+            if float(row["Low"]) <= float(row["EMA_9"]) or float(row["Close"]) < float(row["EMA_20"]):
                 armed["CALL"] = True
-            if float(row["High"]) >= float(row["EMA_9"]):
+            if float(row["High"]) >= float(row["EMA_9"]) or float(row["Close"]) > float(row["EMA_20"]):
                 armed["PUT"] = True
 
         # 3. Skip new entries only if a trade is already open or daily trade cap (5) reached
