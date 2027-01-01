@@ -10,7 +10,6 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 IST = pytz.timezone("Asia/Kolkata")
 
-
 def send_telegram_alert(message):
     print("\n--- TELEGRAM BACKTEST REPORT ---\n" + message)
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -21,7 +20,6 @@ def send_telegram_alert(message):
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message[:3800]}
     res = requests.post(url, json=payload, timeout=10)
     print("Telegram response:", res.status_code, res.text)
-
 
 def get_recommended_strike(spot_price, direction, weekday):
     atm_strike = round(spot_price / 50) * 50
@@ -35,7 +33,6 @@ def get_recommended_strike(spot_price, direction, weekday):
     strike = atm_strike - step if direction == "CALL" else atm_strike + step
     opt_type = "CE" if direction == "CALL" else "PE"
     return f"{strike} {opt_type} ({tag})"
-
 
 def check_candle(row):
     open_p = float(row["Open"])
@@ -89,7 +86,6 @@ def check_candle(row):
 
     return ""
 
-
 def run_60day_backtest():
     df = yf.download("^NSEI", period="60d", interval="5m", progress=False)
     if df.empty:
@@ -126,7 +122,6 @@ def run_60day_backtest():
 
     for i in range(1, len(df)):
         row = df.iloc[i]
-        prev_row = df.iloc[i - 1]
         ts = df.index[i]
         t = ts.time()
         weekday = ts.weekday()
@@ -188,11 +183,11 @@ def run_60day_backtest():
                 results.append(line)
                 active_trade = None
 
-        # 2. Re-arm using the PREVIOUS completed candle (prevents same-bar re-arm + entry)
-        if not pd.isna(prev_row["EMA_9"]):
-            if float(prev_row["Low"]) <= float(prev_row["EMA_9"]):
+        # 2. Re-arm on CURRENT candle (restores immediate EMA_9 bounce entries)
+        if not pd.isna(row["EMA_9"]):
+            if float(row["Low"]) <= float(row["EMA_9"]):
                 armed["CALL"] = True
-            if float(prev_row["High"]) >= float(prev_row["EMA_9"]):
+            if float(row["High"]) >= float(row["EMA_9"]):
                 armed["PUT"] = True
 
         # 3. Skip new entries if a trade is already open or outside session limits
@@ -250,7 +245,6 @@ def run_60day_backtest():
         report = "60-Day Live-Synced EMA+MACD: 0 signals found."
 
     send_telegram_alert(report)
-
 
 if __name__ == "__main__":
     run_60day_backtest()
