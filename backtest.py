@@ -1,7 +1,4 @@
-import os
-import datetime
-import pytz
-import requests
+import os, datetime, pytz, requests
 import yfinance as yf
 import pandas as pd
 import pandas_ta as ta
@@ -13,12 +10,14 @@ IST = pytz.timezone("Asia/Kolkata")
 def send_telegram_alert(message):
     print("--- TELEGRAM BACKTEST REPORT ---\n" + message)
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Missing Telegram secrets.")
-        return
+        return print("Missing Telegram secrets.")
     host = ".".join(["api", "telegram", "org"])
     url = f"https://{host}/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    res = requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": message[:3800]}, timeout=10)
-    print("Telegram response:", res.status_code, res.text)
+    try:
+        res = requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": message[:3800]}, timeout=10)
+        print("Telegram response:", res.status_code, res.text)
+    except requests.RequestException as e:
+        print("Telegram error:", e)
 
 def get_recommended_strike(spot_price, direction, weekday):
     atm = round(spot_price / 50) * 50
@@ -26,27 +25,56 @@ def get_recommended_strike(spot_price, direction, weekday):
     strike = atm - step if direction == "CALL" else atm + step
     return f"{strike} {'CE' if direction == 'CALL' else 'PE'} ({tag})"
 
-def get_previous_swings(df, idx, direction, spot):
-    lookback = df.iloc[max(0, idx - 60):idx]
-    if direction == "CALL":
-        h = lookback["High"].values
-        pivots = sorted({round(float(h[j]), 0) for j in range(1, len(h) - 1) if h[j] > h[j - 1] and h[j] > h[j + 1] and h[j] > spot})[:2]
-    else:
-        l = lookback["Low"].values
-        pivots = sorted({round(float(l[j]), 0) for j in range(1, len(l) - 1) if l[j] < l[j - 1] and l[j] < l[j + 1] and l[j] < spot}, reverse=True)[:2]
-    s1 = f"{pivots[0]:.0f}" if len(pivots) >= 1 else "N/A"
-    s2 = f"{pivots[1]:.0f}" if len(pivots) >= 2 else "N/A"
-    return s1, s2
+def compute_intraday_atr(df, period=14):
+    prev_close = df.groupby(df.index.date)["Close"].shift(1)
+    tr = pd.concat([df["High"] - df["Low"], (df["High"] - prev_close).abs(), (df["Low"] - prev_close).abs()], axis=1).max(axis=1)
+    return tr.groupby(df.index.date).transform(lambda s: s.ewm(alpha=1 / period, min_periods=1, adjust=False).mean())
+
+def compute_daily_pivots(df):
+    daily = df.resample("1D").agg({"High": "max", "Low": "min", "Close": "last"}).dropna()
+    prev = daily.shift(1)
+    pivots = {}
+    for dt, r in prev.iterrows():
+        if pd.isna(r["Close"]):
+            continue
+        h, l, c = float(r["High"]), float(r["Low"]), float(r["Close"])
+        pp = (h + l + c) / 3.0
+        pivots[dt.date()] = {
+            "PP": pp, "R1": 2 * pp - l, "S1": 2 * pp - h,
+            "R2": pp + (h - l), "S2": pp - (h - l),
+            "R3": h + 2 * (pp - l), "S3": l - 2 * (h - pp),
+        }
+    return pivots
+
+def get_pivot_adjusted_tp(spot, direction, atr, risk, base_mult, day_pivots):
+    is_call = direction == "CALL"
+    raw_tp = spot + (base_mult * atr) if is_call else spot - (base_mult * atr)
+    buf = 0.15 * atr
+    if not day_pivots:
+        return round(raw_tp, 2), round(abs(raw_tp - spot) / risk, 2), "ATR-Only"
+
+    levels = sorted(
+        [(k, v) for k, v in day_pivots.items() if (v > spot + buf if is_call else v < spot - buf)],
+        key=lambda x: x[1], reverse=not is_call
+    )
+    for name, lvl in levels:
+        snap_tp = (lvl - buf) if is_call else (lvl + buf)
+        snap_rr = ((snap_tp - spot) if is_call else (spot - snap_tp)) / risk
+        if (lvl <= raw_tp if is_call else lvl >= raw_tp) and snap_rr >= 1.2:
+            return round(snap_tp, 2), round(snap_rr, 2), f"Capped@{name}"
+        if (raw_tp < lvl <= raw_tp + 0.5 * atr) if is_call else (raw_tp > lvl >= raw_tp - 0.5 * atr):
+            return round(snap_tp, 2), round(snap_rr, 2), f"Extended@{name}"
+
+    return round(raw_tp, 2), round(abs(raw_tp - spot) / risk, 2), "ATR-Base"
 
 def check_candle(row, is_first_trade):
+    if any(pd.isna(row[c]) for c in ("EMA_72", "E21_2", "MS_2", "ATR_14")):
+        return "", ""
     hi, lo, spot = float(row["High"]), float(row["Low"]), float(row["Close"])
     e9, e21, e72 = float(row["EMA_9"]), float(row["EMA_21"]), float(row["EMA_72"])
     e9_1, e21_1, e9_2, e21_2 = float(row["E9_1"]), float(row["E21_1"]), float(row["E9_2"]), float(row["E21_2"])
     ml, ms = float(row["MACD_L"]), float(row["MACD_S"])
     ml_1, ms_1, ml_2, ms_2 = float(row["ML_1"]), float(row["MS_1"]), float(row["ML_2"]), float(row["MS_2"])
-
-    if pd.isna(e72) or pd.isna(e21_2) or pd.isna(ms_2) or pd.isna(row["ATR_14"]):
-        return "", ""
 
     if (e9 > e21) and (spot > e72) and (ml > ms):
         cross = ((e9_1 <= e21_1) and (e9 > e21)) or ((e9_2 <= e21_2) and (e9_1 > e21_1)) or ((ml_1 <= ms_1) and (ml > ms)) or ((ml_2 <= ms_2) and (ml_1 > ms_1))
@@ -68,18 +96,18 @@ def run_60day_backtest():
         return print("No data fetched.")
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
-    df.index = df.index.tz_convert(IST)
+    df.index = df.index.tz_localize("UTC").tz_convert(IST) if df.index.tz is None else df.index.tz_convert(IST)
 
     df["EMA_9"], df["EMA_21"], df["EMA_72"] = ta.ema(df["Close"], 9), ta.ema(df["Close"], 21), ta.ema(df["Close"], 72)
     df["E9_1"], df["E21_1"], df["E9_2"], df["E21_2"] = df["EMA_9"].shift(1), df["EMA_21"].shift(1), df["EMA_9"].shift(2), df["EMA_21"].shift(2)
-
     macd = ta.macd(df["Close"], fast=12, slow=26, signal=9)
     df["MACD_L"], df["MACD_S"] = macd["MACD_12_26_9"], macd["MACDs_12_26_9"]
     df["ML_1"], df["MS_1"], df["ML_2"], df["MS_2"] = df["MACD_L"].shift(1), df["MACD_S"].shift(1), df["MACD_L"].shift(2), df["MACD_S"].shift(2)
-    df["ATR_14"] = ta.atr(df["High"], df["Low"], df["Close"], 14)
+    df["ATR_14"] = compute_intraday_atr(df, 14)
+    pivots_map = compute_daily_pivots(df)
 
     results, monthly_r, cooldown = [], {}, {"CALL": None, "PUT": None}
-    current_day, daily_trades, net_r, active = None, 0, 0.0, None
+    current_day, daily_trades, net_r, wins, losses, active = None, 0, 0.0, 0, 0, None
 
     for i in range(2, len(df)):
         row, ts = df.iloc[i], df.index[i]
@@ -97,7 +125,7 @@ def run_60day_backtest():
             if (is_call and lo <= sl) or (not is_call and hi >= sl):
                 outcome, r_chg = "SL Hit (-1.0R)", -1.0
             elif (is_call and hi >= tp) or (not is_call and lo <= tp):
-                outcome, r_chg = f"Target Hit (+{rr:.1f}R)", rr
+                outcome, r_chg = f"Target Hit (+{rr:.2f}R)", rr
             elif t >= datetime.time(15, 15):
                 r_chg = round(((cp - entry) if is_call else (entry - cp)) / risk, 2) if risk > 0 else 0.0
                 outcome = f"15:15 Close ({r_chg:+.2f}R)"
@@ -105,38 +133,38 @@ def run_60day_backtest():
             if outcome:
                 net_r += r_chg
                 monthly_r[m_key] += r_chg
+                wins += int(r_chg > 0)
+                losses += int(r_chg < 0)
                 if "SL Hit" in outcome:
                     cooldown[active["dir"]] = ts + datetime.timedelta(minutes=15)
-                line = f"- {active['ts'].strftime('%b %d %H:%M')} {active['dir']} [{active['reason']}] | {entry:.0f} (SL:{sl:.0f} TP:{tp:.0f} | Swings:{active['s1']}/{active['s2']}) | {active['strike']} -> {outcome}"
+                line = f"- {active['ts'].strftime('%b %d %H:%M')} {active['dir']} [{active['reason']}] | {entry:.0f} (SL:{sl:.0f} TP:{tp:.0f} [{active['tp_note']}]) | {active['strike']} -> {outcome}"
                 print(line)
                 results.append(line)
                 active = None
+                continue
 
-        if active is not None or not (datetime.time(9, 45) <= t <= datetime.time(14, 30)) or daily_trades >= 5:
+        if not (datetime.time(9, 45) <= t <= datetime.time(14, 30)) or daily_trades >= 5:
             continue
 
         sig, reason = check_candle(row, daily_trades == 0)
         if sig and (cooldown[sig] is None or ts >= cooldown[sig]):
             daily_trades += 1
             is_call, spot, atr = (sig == "CALL"), float(row["Close"]), float(row["ATR_14"])
-            t_mult, rr = (3.0, 2.0) if t < datetime.time(12, 0) else (2.25, 1.5)
+            base_mult = 3.0 if t < datetime.time(12, 0) else 2.25
             risk = 1.5 * atr
-            s1, s2 = get_previous_swings(df, i, sig, spot)
+            tp, actual_rr, tp_note = get_pivot_adjusted_tp(spot, sig, atr, risk, base_mult, pivots_map.get(ts.date()))
             active = {
-                "dir": sig, "reason": reason, "ts": ts, "entry": spot, "risk": risk, "rr": rr,
+                "dir": sig, "reason": reason, "ts": ts, "entry": spot, "risk": risk, "rr": actual_rr,
                 "sl": round(spot - risk, 2) if is_call else round(spot + risk, 2),
-                "tp": round(spot + t_mult * atr, 2) if is_call else round(spot - t_mult * atr, 2),
-                "strike": get_recommended_strike(spot, sig, ts.weekday()), "s1": s1, "s2": s2
+                "tp": tp, "tp_note": tp_note, "strike": get_recommended_strike(spot, sig, ts.weekday())
             }
 
     if results:
-        wins = sum(1 for r in results if "Target Hit" in r or ("Close (+" in r and "+0.00R" not in r))
-        losses = sum(1 for r in results if "SL Hit" in r or "Close (-" in r)
-        wr = round((wins / (wins + losses)) * 100, 1) if (wins + losses) > 0 else 0
+        wr = round((wins / (wins + losses)) * 100, 1) if (wins + losses) > 0 else 0.0
         m_str = " | ".join(f"{m}: {r:+.1f}R" for m, r in monthly_r.items())
-        report = f"60-Day EMA 9/21/72 + MACD ({len(results)} Signals)\nWins: {wins} | Losses: {losses} | Win Rate: {wr}%\nNet R-Multiple: {net_r:+.1f}R\nBy Month: {m_str}\n\nLast 20 Trades:\n" + "\n".join(results[-20:])
+        report = f"60-Day EMA 9/21/72 + MACD + Pivots ({len(results)} Signals)\nWins: {wins} | Losses: {losses} | Win Rate: {wr}%\nNet R-Multiple: {net_r:+.1f}R\nBy Month: {m_str}\n\nLast 20 Trades:\n" + "\n".join(results[-20:])
     else:
-        report = "60-Day EMA 9/21/72 + MACD: 0 signals found."
+        report = "60-Day EMA 9/21/72 + MACD + Pivots: 0 signals found."
 
     send_telegram_alert(report)
 
