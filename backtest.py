@@ -7,14 +7,15 @@ IST = pytz.timezone("Asia/Kolkata")
 MACD_FAST = 12
 MACD_SLOW = 36
 MACD_SIGNAL = 9
-MIN_MACD_SEP_ATR = 0.03  # Optional separation guard against micro-crosses (0.0 to disable)
+MIN_MACD_SEP_ATR = 0.0   # Set to 0.0 to allow all clean crossovers (previously 0.03 skipped 21)
 
 # Risk & Multi-Target ATR settings
 SL_ATR_MULT = 1.5
 TP_ATR_MULTS = (3.0, 4.5, 6.0)  # TP1, TP2, TP3 in ATR units from entry (2R, 3R, 4R vs 1.5R SL)
 
-# No-overlap guard: minimum gap after ANY trade exit before opening the next trade
-NO_OVERLAP_COOLDOWN_MIN = 5
+# No-overlap & Cooldown settings
+NO_OVERLAP_COOLDOWN_MIN = 30    # 30-minute global cooldown after ANY trade exit
+BLOCK_OPP_AFTER_SL = True       # Block opposite direction for the rest of the day after an SL Hit
 
 
 def send_telegram_alert(msg):
@@ -140,7 +141,7 @@ def _price_to_r(entry, price, risk, is_call):
     return ((price - entry) if is_call else (entry - price)) / risk
 
 
-def _close_trade(act, exit_price, label, ts, mk, m_r, r_hist, res, cd):
+def _close_trade(act, exit_price, label, ts, mk, m_r, r_hist, res, cd, blocked_dirs):
     ic = act["dir"] == "CALL"
     ent, rsk = act["entry"], act["risk"]
     remaining_w = sum(act["leg_weights"])
@@ -154,10 +155,15 @@ def _close_trade(act, exit_price, label, ts, mk, m_r, r_hist, res, cd):
     wins_inc = int(total_r > 0)
     loss_inc = int(total_r < 0)
 
-    is_sl = "SL" in label
-    dir_cd = ts + datetime.timedelta(minutes=20 if is_sl else 15)
-    cd[act["dir"]] = dir_cd
-    cd["GLOBAL"] = max(dir_cd, ts + datetime.timedelta(minutes=NO_OVERLAP_COOLDOWN_MIN))
+    # 30-minute global cooldown after ANY trade exit (no overlap across CALL/PUT)
+    exit_cd = ts + datetime.timedelta(minutes=NO_OVERLAP_COOLDOWN_MIN)
+    cd[act["dir"]] = exit_cd
+    cd["GLOBAL"] = exit_cd
+
+    # Optional same-day opposite-direction block after an SL Hit
+    if BLOCK_OPP_AFTER_SL and "SL Hit" in label and total_r < 0:
+        opp_dir = "PUT" if ic else "CALL"
+        blocked_dirs.add(opp_dir)
 
     legs_str = ",".join(act["hits"]) if act["hits"] else "None"
     ln = (
@@ -198,7 +204,8 @@ def run_60day_backtest():
 
     piv_map, res, r_hist, m_r = compute_pivots(df), [], [], {}
     cd = {"CALL": None, "PUT": None, "GLOBAL": None}
-    skips = {"macd_sep": 0, "overlap": 0}
+    blocked_dirs = set()
+    skips = {"macd_sep": 0, "cooldown": 0, "opp_sl_block": 0}
     c_day, d_tr, d_ls, net_r, wins, losses, act = None, 0, 0, 0.0, 0, 0, None
 
     for i in range(2, len(df)):
@@ -211,12 +218,15 @@ def run_60day_backtest():
                 prev_row, prev_ts = df.iloc[i - 1], df.index[i - 1]
                 prev_mk = prev_ts.strftime("%b %Y")
                 tot_r, w_inc, l_inc = _close_trade(
-                    act, float(prev_row["Close"]), "EOD Close", prev_ts, prev_mk, m_r, r_hist, res, cd
+                    act, float(prev_row["Close"]), "EOD Close", prev_ts, prev_mk, m_r, r_hist, res, cd, blocked_dirs
                 )
                 net_r += tot_r
                 wins += w_inc
                 losses += l_inc
-            c_day, cd, d_tr, d_ls, act = ts.date(), {"CALL": None, "PUT": None, "GLOBAL": None}, 0, 0, None
+            c_day = ts.date()
+            cd = {"CALL": None, "PUT": None, "GLOBAL": None}
+            blocked_dirs = set()
+            d_tr, d_ls, act = 0, 0, None
 
         if act is not None:
             hi, lo, cp, ic = float(row["High"]), float(row["Low"]), float(row["Close"]), act["dir"] == "CALL"
@@ -226,7 +236,7 @@ def run_60day_backtest():
             # 1. Check stop loss first (conservative intra-bar assumption)
             if (ic and lo <= sl) or (not ic and hi >= sl):
                 label = "SL Hit" if not act["hits"] else f"Trail SL ({act['hits'][-1]})"
-                tot_r, w_inc, l_inc = _close_trade(act, sl, label, ts, mk, m_r, r_hist, res, cd)
+                tot_r, w_inc, l_inc = _close_trade(act, sl, label, ts, mk, m_r, r_hist, res, cd, blocked_dirs)
                 net_r += tot_r
                 wins += w_inc
                 losses += l_inc
@@ -254,7 +264,9 @@ def run_60day_backtest():
                             act["sl"] = act["tps"][0]
 
                 if all(act["tp_done"]):
-                    tot_r, w_inc, l_inc = _close_trade(act, act["tps"][-1], "TP3 Full", ts, mk, m_r, r_hist, res, cd)
+                    tot_r, w_inc, l_inc = _close_trade(
+                        act, act["tps"][-1], "TP3 Full", ts, mk, m_r, r_hist, res, cd, blocked_dirs
+                    )
                     net_r += tot_r
                     wins += w_inc
                     losses += l_inc
@@ -262,7 +274,7 @@ def run_60day_backtest():
 
             # 3. Time-based exit at 15:15 IST
             if not closed and t >= datetime.time(15, 15):
-                tot_r, w_inc, l_inc = _close_trade(act, cp, "15:15 Close", ts, mk, m_r, r_hist, res, cd)
+                tot_r, w_inc, l_inc = _close_trade(act, cp, "15:15 Close", ts, mk, m_r, r_hist, res, cd, blocked_dirs)
                 net_r += tot_r
                 wins += w_inc
                 losses += l_inc
@@ -271,54 +283,57 @@ def run_60day_backtest():
                 act = None
                 continue
 
-        # Never open a new trade while another is still active or before global cooldown expires
+        # Never open a new trade while another is still active or within 30-min cooldown
         if act is not None:
             continue
         if not (datetime.time(9, 40) <= t <= datetime.time(13, 45)) or d_tr >= 4 or d_ls >= 2:
             continue
-        if cd["GLOBAL"] is not None and ts < cd["GLOBAL"]:
-            continue
 
         dp = piv_map.get(ts.date())
         sig, rsn = check_candle(row, dp, skips)
-        if sig and (cd[sig] is None or ts >= cd[sig]):
-            if cd["GLOBAL"] is not None and ts < cd["GLOBAL"]:
-                skips["overlap"] += 1
-                continue
-            d_tr += 1
-            ic, sp, atr = (sig == "CALL"), float(row["Close"]), float(row["ATR_14"])
-            rsk = round(SL_ATR_MULT * atr, 2)
-            sl = round(sp - rsk, 2) if ic else round(sp + rsk, 2)
-            tps = [
-                round(sp + m * atr, 2) if ic else round(sp - m * atr, 2)
-                for m in TP_ATR_MULTS
-            ]
-            act = {
-                "dir": sig,
-                "reason": rsn,
-                "ts": ts,
-                "entry": sp,
-                "risk": rsk,
-                "init_sl": sl,
-                "sl": sl,
-                "tps": tps,
-                "tp1": tps[0],
-                "tp2": tps[1],
-                "tp3": tps[2],
-                "tp_done": [False, False, False],
-                "leg_weights": [1 / 3, 1 / 3, 1 / 3],
-                "hits": [],
-                "realized_r": 0.0,
-                "strk": get_strike(sp, sig, ts.weekday()),
-            }
+        if not sig:
+            continue
+        if cd["GLOBAL"] is not None and ts < cd["GLOBAL"]:
+            skips["cooldown"] += 1
+            continue
+        if sig in blocked_dirs:
+            skips["opp_sl_block"] += 1
+            continue
+
+        d_tr += 1
+        ic, sp, atr = (sig == "CALL"), float(row["Close"]), float(row["ATR_14"])
+        rsk = round(SL_ATR_MULT * atr, 2)
+        sl = round(sp - rsk, 2) if ic else round(sp + rsk, 2)
+        tps = [
+            round(sp + m * atr, 2) if ic else round(sp - m * atr, 2)
+            for m in TP_ATR_MULTS
+        ]
+        act = {
+            "dir": sig,
+            "reason": rsn,
+            "ts": ts,
+            "entry": sp,
+            "risk": rsk,
+            "init_sl": sl,
+            "sl": sl,
+            "tps": tps,
+            "tp1": tps[0],
+            "tp2": tps[1],
+            "tp3": tps[2],
+            "tp_done": [False, False, False],
+            "leg_weights": [1 / 3, 1 / 3, 1 / 3],
+            "hits": [],
+            "realized_r": 0.0,
+            "strk": get_strike(sp, sig, ts.weekday()),
+        }
 
     exp_r, pf, max_dd = compute_metrics(r_hist)
     pf_str = "inf" if pf == float("inf") else f"{pf:.2f}"
     wr = round((wins / (wins + losses)) * 100, 1) if (wins + losses) > 0 else 0.0
-    skip_str = f"Skips -> MACD_Sep:{skips['macd_sep']} Overlap:{skips['overlap']}"
+    skip_str = f"Skips -> MACD_Sep:{skips['macd_sep']} Cooldown30m:{skips['cooldown']} OppSLBlock:{skips['opp_sl_block']}"
     if res:
         rep = (
-            f"60-Day VWAP + MACD(12,36,9) SL:{SL_ATR_MULT}ATR TPs:{TP_ATR_MULTS} ({len(res)} Signals)\n"
+            f"60-Day VWAP + MACD(12,36,9) SL:{SL_ATR_MULT}ATR TPs:{TP_ATR_MULTS} CD:{NO_OVERLAP_COOLDOWN_MIN}m ({len(res)} Signals)\n"
             f"Wins: {wins} | Losses: {losses} | Win Rate: {wr}%\n"
             f"Net R: {net_r:+.1f}R | Exp: {exp_r:+.2f}R | PF: {pf_str} | MaxDD: -{max_dd:.1f}R\n"
             f"{skip_str}\n"
