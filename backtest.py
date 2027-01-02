@@ -15,7 +15,8 @@ def send_telegram_alert(message):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print("Missing Telegram secrets.")
         return
-    url = f"https://telegram.org{TELEGRAM_BOT_TOKEN}/sendMessage"
+    host = ".".join(["api", "telegram", "org"])
+    url = f"https://{host}/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     res = requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": message[:3800]}, timeout=10)
     print("Telegram response:", res.status_code, res.text)
 
